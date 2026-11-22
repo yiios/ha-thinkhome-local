@@ -1,0 +1,780 @@
+"""Pure-Python asyncio client for ThinkHome P9S local TCP 3030 control.
+
+Live dynamic discovery architecture (zero snapshotted device lists):
+  - On every connection, opens RAM discovery flag *0x200001C6 (CMD 0xFE 0x11)
+    around CMD 0x05(0x01) so P9S dynamically reports every online RS-485 device
+    via CMD 0x09 -> auto-bound via CMD 0x0A -> identified via CMD 0x07 sub5.
+  - Non-blocking background timer closes CMD 0xFE 0x10 after the ~32s F0 sweep
+    while already-bound devices are immediately controllable in real time.
+  - Automatic DHCP IP self-healing matched strictly by `expected_coord_id`.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Awaitable, Callable, Sequence
+
+from .const import (
+    CURTAIN_VAL_CLOSE,
+    CURTAIN_VAL_OPEN,
+    CURTAIN_VAL_STOP,
+    DEFAULT_DISCOVERY_WINDOW_SECONDS,
+)
+from .discovery import (
+    ConnectionFactory,
+    DiscoveredGateway,
+    _default_open_connection,
+    async_find_gateway_by_coord_id,
+    async_probe_p9s,
+    subnet_prefix_from_ip,
+)
+from .protocol import (
+    AC_OP_FAN,
+    AC_OP_MODE,
+    AC_OP_POWER,
+    AC_OP_TARGET_TEMP,
+    CURTAIN_OP_POSITION,
+    FLOOR_OP_MODE,
+    FLOOR_OP_PANEL_LOCK,
+    FLOOR_OP_POWER,
+    FLOOR_OP_TARGET_TEMP,
+    Frame5A,
+    P9SStateStore,
+    StreamParser5A,
+    build_cmd02_challenge,
+    build_cmd05_login_ok,
+    build_cmd0a_bind,
+    build_cmd10_ac,
+    build_cmd10_curtain,
+    build_cmd10_floor_heat,
+    build_cmd10_single_power,
+    build_cmd16_heartbeat_ack,
+    build_cmdfe_discovery,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+StateCallback = Callable[[], None]
+HostChangedCallback = Callable[[str], None]
+RediscoverFn = Callable[[str, str | None, int], Awaitable[DiscoveredGateway | None]]
+
+__all__ = ["P9SClient", "StateCallback", "HostChangedCallback", "async_probe_p9s"]
+
+
+class _WrongGatewayError(ConnectionError):
+    """Raised when the IP now hosts a different P9S coord_id (DHCP IP swap)."""
+
+
+class P9SClient:
+    """Persistent asyncio connection manager for ThinkHome P9S (:3030)."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int = 3030,
+        *,
+        bind_terminals: Sequence[str] = (),
+        expected_coord_id: str | None = None,
+        subnet_prefix: str | None = None,
+        on_host_changed: HostChangedCallback | None = None,
+        read_timeout: float = 48.0,
+        reconnect_delays: tuple[float, ...] = (3.0, 3.0, 5.0, 10.0),
+        post_login_wait: float = 0.45,
+        bind_interval: float = 0.15,
+        discovery_window: float = DEFAULT_DISCOVERY_WINDOW_SECONDS,
+        rediscover_after_failures: int = 4,
+        rediscover_cooldown: float = 60.0,
+        connection_factory: ConnectionFactory = _default_open_connection,
+        rediscover_fn: RediscoverFn | None = None,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self._bind_terminals: list[str] = [t.upper() for t in bind_terminals]
+        self.expected_coord_id = expected_coord_id.upper() if expected_coord_id else None
+        self.subnet_prefix = subnet_prefix or subnet_prefix_from_ip(host)
+        self._on_host_changed = on_host_changed
+        self.read_timeout = read_timeout
+        self.reconnect_delays = reconnect_delays
+        self.post_login_wait = post_login_wait
+        self.bind_interval = bind_interval
+        self.discovery_window = max(0.0, discovery_window)
+        self.rediscover_after_failures = max(1, rediscover_after_failures)
+        self.rediscover_cooldown = max(0.0, rediscover_cooldown)
+        self._connection_factory = connection_factory
+        self._rediscover_fn = rediscover_fn
+
+        self.state = P9SStateStore()
+        self.ip_migration_count = 0
+        self._callbacks: set[StateCallback] = set()
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._ready_event = asyncio.Event()
+        self._tx_lock = asyncio.Lock()
+        self._writer: asyncio.StreamWriter | None = None
+        self._seq = 1
+        self._session_bound: set[str] = set()
+        self._session_was_ready = False
+        self._last_rediscover_ts: float = -1e9
+        # (tid, channel) -> list of pending (expected_on, Future[bool])
+        self._pending_switch_acks: dict[
+            tuple[str, int], list[tuple[bool, asyncio.Future[bool]]]
+        ] = {}
+        # (ev_type, tid, route, op) -> list of pending (expected_val, Future[bool])
+        self._pending_cmd_acks: dict[
+            tuple[str, str, int, int], list[tuple[int, asyncio.Future[bool]]]
+        ] = {}
+
+    @property
+    def bind_terminals(self) -> tuple[str, ...]:
+        return tuple(self._bind_terminals)
+
+    def add_listener(self, cb: StateCallback) -> Callable[[], None]:
+        """Register a state-update callback; returns unsubscribe callable."""
+        self._callbacks.add(cb)
+
+        def _unsub() -> None:
+            self._callbacks.discard(cb)
+
+        return _unsub
+
+    def _notify(self) -> None:
+        for cb in tuple(self._callbacks):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Error in ThinkHome P9S state listener")
+
+    def _next_seq(self) -> int:
+        val = self._seq & 0xFF
+        self._seq = (self._seq + 1) & 0xFF
+        if self._seq == 0:
+            self._seq = 1
+        return val
+
+    async def start(self) -> None:
+        """Start background connection + keepalive task."""
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._run_loop(), name=f"thinkhome_p9s_{self.host}")
+
+    async def stop(self) -> None:
+        """Gracefully stop background task and close socket."""
+        self._stop_event.set()
+        self._cancel_pending_acks(ConnectionError("P9S client stopped"))
+        if self._writer is not None:
+            try:
+                self._writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        self.state.connected = False
+        self.state.ready = False
+        self._ready_event.clear()
+        self._notify()
+
+    async def async_trigger_rescan(self) -> None:
+        """Force a fresh zero-sandbox RS-485 F0 discovery pass on the live session."""
+        if self._writer is not None and not self._writer.is_closing():
+            self._writer.close()
+
+    async def wait_ready(self, timeout: float = 45.0) -> None:
+        """Wait until handshake & session activation completes."""
+        await asyncio.wait_for(self._ready_event.wait(), timeout=timeout)
+
+    async def _send_raw(self, raw: bytes) -> None:
+        async with self._tx_lock:
+            writer = self._writer
+            if writer is None or writer.is_closing():
+                raise ConnectionError("P9S TCP connection is not open")
+            writer.write(raw)
+            await writer.drain()
+
+    async def async_set_switch(
+        self,
+        tid: str,
+        channel: int,
+        on: bool,
+        *,
+        wait_ack: bool = True,
+        timeout: float = 3.5,
+        raise_on_timeout: bool = True,
+    ) -> bool:
+        """Send CMD 0x10 ON/OFF to a single-power channel (P8C or P9C).
+
+        Waits for live CMD 0x90 (sel=0x11 immediate ack or sel=0x81 poll) confirmation.
+        On slower 9600 bps P9C breakers, callers may pass raise_on_timeout=False so a
+        delayed RS-485 poll does not surface a false error when the TCP write succeeded.
+        """
+        tid_up = tid.upper()
+        if not self.state.ready:
+            raise ConnectionError("P9S session is not ready (handshake incomplete)")
+
+        # Ensure terminal is bound in current session before sending CMD 0x10
+        if tid_up not in self._session_bound:
+            await self._bind_if_needed(tid_up)
+            await asyncio.sleep(0.15)
+
+        fut: asyncio.Future[bool] | None = None
+        key = (tid_up, channel)
+        if wait_ack:
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._pending_switch_acks.setdefault(key, []).append((on, fut))
+
+        frame = build_cmd10_single_power(self._next_seq(), tid_up, channel, on)
+        try:
+            await self._send_raw(frame)
+            if fut is None:
+                return True
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                if raise_on_timeout:
+                    raise
+                _LOGGER.debug(
+                    "CMD 0x10 switch %s ch=%d on=%s sent without immediate CMD 0x90 echo within %.1fs",
+                    tid_up,
+                    channel,
+                    on,
+                    timeout,
+                )
+                return False
+        finally:
+            if fut is not None:
+                waiters = self._pending_switch_acks.get(key)
+                if waiters:
+                    self._pending_switch_acks[key] = [w for w in waiters if w[1] is not fut]
+                    if not self._pending_switch_acks[key]:
+                        del self._pending_switch_acks[key]
+
+    async def _send_cmd10_with_ack(
+        self,
+        tid: str,
+        frame: bytes,
+        *,
+        ack_key: tuple[str, str, int, int] | None = None,
+        expected_val: int | None = None,
+        wait_ack: bool = True,
+        timeout: float = 4.0,
+    ) -> bool:
+        """Send a CMD 0x10 frame on a ready session and optionally wait for CMD 0x90 echo."""
+        tid_up = tid.upper()
+        if not self.state.ready:
+            raise ConnectionError("P9S session is not ready (handshake incomplete)")
+
+        if tid_up not in self._session_bound:
+            await self._bind_if_needed(tid_up)
+            await asyncio.sleep(0.15)
+
+        fut: asyncio.Future[bool] | None = None
+        if wait_ack and ack_key is not None and expected_val is not None:
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._pending_cmd_acks.setdefault(ack_key, []).append((expected_val, fut))
+
+        try:
+            await self._send_raw(frame)
+            if fut is None:
+                return True
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                _LOGGER.debug(
+                    "CMD 0x10 sent to %s (key=%s, val=%s) without immediate CMD 0x90 echo within %.1fs",
+                    tid_up,
+                    ack_key,
+                    expected_val,
+                    timeout,
+                )
+                return False
+        finally:
+            if fut is not None and ack_key is not None:
+                waiters = self._pending_cmd_acks.get(ack_key)
+                if waiters:
+                    self._pending_cmd_acks[ack_key] = [w for w in waiters if w[1] is not fut]
+                    if not self._pending_cmd_acks[ack_key]:
+                        del self._pending_cmd_acks[ack_key]
+
+    async def async_set_ac_power(
+        self, tid: str, route: int, on: bool, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        val = 1 if on else 0
+        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_POWER, val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("ac_zone", tid_up, route, AC_OP_POWER),
+            expected_val=val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_ac_mode(
+        self, tid: str, route: int, mode_val: int, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_MODE, mode_val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("ac_zone", tid_up, route, AC_OP_MODE),
+            expected_val=mode_val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_ac_fan(
+        self, tid: str, route: int, fan_val: int, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_FAN, fan_val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("ac_zone", tid_up, route, AC_OP_FAN),
+            expected_val=fan_val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_ac_temperature(
+        self, tid: str, route: int, temp_c: float, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        val = max(16, min(32, int(round(temp_c))))
+        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_TARGET_TEMP, val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("ac_zone", tid_up, route, AC_OP_TARGET_TEMP),
+            expected_val=val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_floor_power(
+        self, tid: str, route: int, on: bool, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        # Firmware verified (0x08019864 L26561 & 0x08019618 L26283):
+        # P9X-DN op=0x04 wire polarity is inverted: 0 -> RS-485 01 (ON), 1 -> RS-485 00 (OFF).
+        val = 0 if on else 1
+        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_POWER, val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("floor_zone", tid_up, route, FLOOR_OP_POWER),
+            expected_val=val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_floor_mode(
+        self, tid: str, route: int, mode_val: int, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_MODE, mode_val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("floor_zone", tid_up, route, FLOOR_OP_MODE),
+            expected_val=mode_val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_floor_temperature(
+        self, tid: str, route: int, temp_c: float, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        clamped = max(5.0, min(35.0, round(temp_c * 2.0) / 2.0))
+        val16 = int(round(clamped * 10.0))
+        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_TARGET_TEMP, val16)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("floor_zone", tid_up, route, FLOOR_OP_TARGET_TEMP),
+            expected_val=val16,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_floor_panel_lock(
+        self, tid: str, route: int, lock_val: int, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_PANEL_LOCK, lock_val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("floor_zone", tid_up, route, FLOOR_OP_PANEL_LOCK),
+            expected_val=lock_val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_curtain(
+        self, tid: str, route: int, value: int, *, wait_ack: bool = False, timeout: float = 3.0
+    ) -> bool:
+        """Control P9X-CL curtain track: value=0..100 (%), 0xF2 (open), 0xF1 (stop), 0xF0 (close)."""
+        tid_up = tid.upper()
+        if value not in (CURTAIN_VAL_STOP, CURTAIN_VAL_CLOSE, CURTAIN_VAL_OPEN) and not (0 <= value <= 100):
+            raise ValueError(f"curtain value must be 0..100 or 0xF0/0xF1/0xF2, got {value}")
+        frame = build_cmd10_curtain(self._next_seq(), tid_up, route, value, op=CURTAIN_OP_POSITION)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("curtain", tid_up, route, CURTAIN_OP_POSITION),
+            expected_val=value,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    def _cancel_pending_acks(self, exc: Exception) -> None:
+        for waiters in self._pending_switch_acks.values():
+            for _, fut in waiters:
+                if not fut.done():
+                    fut.set_exception(exc)
+        self._pending_switch_acks.clear()
+        for waiters in self._pending_cmd_acks.values():
+            for _, fut in waiters:
+                if not fut.done():
+                    fut.set_exception(exc)
+        self._pending_cmd_acks.clear()
+
+    async def _bind_if_needed(self, tid: str) -> None:
+        tid_up = tid.upper()
+        if tid_up not in self._bind_terminals:
+            self._bind_terminals.append(tid_up)
+        if tid_up in self._session_bound:
+            return
+        self._session_bound.add(tid_up)
+        await self._send_raw(build_cmd0a_bind(tid_up, self._next_seq(), online=True))
+
+    async def _handle_frame(self, frame: Frame5A) -> list[dict]:
+        # Answer P9S 20.1s heartbeat immediately to prevent USR-WIFI232 watchdog reboot
+        if frame.cmd == 0x04:
+            try:
+                await self._send_raw(build_cmd16_heartbeat_ack(self._next_seq()))
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Failed to send CMD 0x16 heartbeat ACK: %s", err)
+
+        events = self.state.apply_frame(frame)
+        for ev in events:
+            if ev.get("type") == "discovered":
+                try:
+                    await self._bind_if_needed(ev["tid"])
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Failed auto-binding discovered tid %s: %s", ev["tid"], err)
+            elif ev.get("type") == "switch":
+                key = (ev["tid"], ev["channel"])
+                actual_on = bool(ev["on"])
+                waiters = self._pending_switch_acks.get(key)
+                if waiters:
+                    remaining = []
+                    for expected_on, fut in waiters:
+                        if not fut.done():
+                            if actual_on == expected_on:
+                                fut.set_result(True)
+                            else:
+                                remaining.append((expected_on, fut))
+                    if remaining:
+                        self._pending_switch_acks[key] = remaining
+                    else:
+                        del self._pending_switch_acks[key]
+            elif ev.get("type") in ("ac_zone", "floor_zone", "curtain"):
+                ack_key = (ev["type"], ev["tid"], ev["route"], ev["op"])
+                actual_val = ev.get("val")
+                waiters = self._pending_cmd_acks.get(ack_key)
+                if waiters and actual_val is not None:
+                    remaining_cmd = []
+                    for expected_val, fut in waiters:
+                        if not fut.done():
+                            if actual_val == expected_val:
+                                fut.set_result(True)
+                            else:
+                                remaining_cmd.append((expected_val, fut))
+                    if remaining_cmd:
+                        self._pending_cmd_acks[ack_key] = remaining_cmd
+                    else:
+                        del self._pending_cmd_acks[ack_key]
+        if events:
+            self._notify()
+        return events
+
+    async def _pump_for(
+        self,
+        reader: asyncio.StreamReader,
+        parser: StreamParser5A,
+        duration: float,
+        *,
+        stop_on_cmd: int | None = None,
+    ) -> bool:
+        """Read and handle frames for up to `duration` seconds. Returns True if stop_on_cmd seen."""
+        deadline = asyncio.get_running_loop().time() + duration
+        while not self._stop_event.is_set():
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return False
+            try:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=remaining)
+            except asyncio.TimeoutError:
+                return False
+            if not chunk:
+                raise ConnectionError("P9S peer closed connection")
+            for frame in parser.feed(chunk):
+                await self._handle_frame(frame)
+                if stop_on_cmd is not None and frame.cmd == stop_on_cmd:
+                    return True
+        return False
+
+    async def _try_rediscover_host(self, *, force: bool = False) -> bool:
+        """Attempt to re-locate our P9S gateway on the LAN by matching expected_coord_id."""
+        coord_id = self.expected_coord_id or self.state.coord_id
+        if not coord_id:
+            return False
+        now = asyncio.get_running_loop().time()
+        if not force and (now - self._last_rediscover_ts) < self.rediscover_cooldown:
+            return False
+        self._last_rediscover_ts = now
+
+        prefix = self.subnet_prefix or subnet_prefix_from_ip(self.host)
+        _LOGGER.info(
+            "Re-scanning LAN (prefix=%s) to locate ThinkHome P9S coord_id=%s after DHCP IP change...",
+            prefix,
+            coord_id,
+        )
+        try:
+            if self._rediscover_fn is not None:
+                gw = await self._rediscover_fn(coord_id, prefix, self.port)
+            else:
+                gw = await async_find_gateway_by_coord_id(
+                    coord_id,
+                    subnet_prefix=prefix,
+                    port=self.port,
+                    rounds=2,
+                    round_interval=8.0,
+                    connection_factory=self._connection_factory,
+                )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("LAN re-discovery for coord_id=%s failed: %s", coord_id, err)
+            return False
+
+        if gw is None:
+            _LOGGER.info("LAN re-discovery did not find coord_id=%s yet", coord_id)
+            return False
+
+        if gw.host != self.host:
+            old_host = self.host
+            self.host = gw.host
+            new_prefix = subnet_prefix_from_ip(gw.host)
+            if new_prefix:
+                self.subnet_prefix = new_prefix
+            self.ip_migration_count += 1
+            _LOGGER.warning(
+                "ThinkHome P9S (%s) moved IP via DHCP: %s -> %s (source=%s)",
+                coord_id,
+                old_host,
+                gw.host,
+                gw.source,
+            )
+            if self._on_host_changed is not None:
+                try:
+                    self._on_host_changed(gw.host)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Error in on_host_changed callback")
+            self._notify()
+        return True
+
+    async def _run_single_session(self) -> None:
+        _LOGGER.info("Connecting to ThinkHome P9S at %s:%s", self.host, self.port)
+        reader, writer = await asyncio.wait_for(
+            self._connection_factory(self.host, self.port),
+            timeout=5.0,
+        )
+        self._writer = writer
+        self._session_bound.clear()
+        self._session_was_ready = False
+        self.state.connected = True
+        self.state.ready = False
+        self._ready_event.clear()
+        self._notify()
+
+        parser = StreamParser5A()
+        discovery_opened = False
+        close_disc_task: asyncio.Task[None] | None = None
+
+        async def _close_discovery_later(cid: str, delay: float) -> None:
+            nonlocal discovery_opened
+            await asyncio.sleep(delay)
+            if discovery_opened and not self._stop_event.is_set():
+                try:
+                    await self._send_raw(
+                        build_cmdfe_discovery(cid, enable=False, seq=self._next_seq())
+                    )
+                    discovery_opened = False
+                    _LOGGER.info(
+                        "Live zero-sandbox discovery window finished (coord=%s, discovered=%d)",
+                        cid,
+                        len(self.state.discovered_terminals),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+        try:
+            # Step 1: CMD 0x02 auth challenge -> wait CMD 0x03
+            authed = False
+            prev_coord = self.state.coord_id
+            self.state.coord_id = None
+            for _ in range(3):
+                await self._send_raw(build_cmd02_challenge(self._next_seq()))
+                if await self._pump_for(reader, parser, 2.0, stop_on_cmd=0x03):
+                    authed = True
+                    break
+            if not authed or not self.state.coord_id:
+                self.state.coord_id = prev_coord
+                raise TimeoutError("P9S did not reply CMD 0x03 to CMD 0x02 challenge")
+
+            # Verify gateway identity (protects against DHCP IP swap between two gateways)
+            if self.expected_coord_id and self.state.coord_id != self.expected_coord_id:
+                wrong_cid = self.state.coord_id
+                self.state.coord_id = self.expected_coord_id
+                raise _WrongGatewayError(
+                    f"Gateway at {self.host}:{self.port} replied coord_id={wrong_cid}, "
+                    f"expected {self.expected_coord_id}"
+                )
+            if not self.expected_coord_id:
+                self.expected_coord_id = self.state.coord_id
+
+            # Step 2: ALWAYS open RAM discovery flag *0x200001C6 = 1 around CMD 0x05(0x01)
+            # so P9S dynamically discovers ALL live RS-485 sub-devices on every session!
+            await self._send_raw(
+                build_cmdfe_discovery(self.state.coord_id, enable=True, seq=self._next_seq())
+            )
+            discovery_opened = True
+            await self._pump_for(reader, parser, 0.25)
+
+            await self._send_raw(build_cmd05_login_ok(self._next_seq()))
+            await self._pump_for(reader, parser, self.post_login_wait)
+
+            # Idempotent reinforcement of *0x200001C6 = 1 right after CMD 0x05
+            await self._send_raw(
+                build_cmdfe_discovery(self.state.coord_id, enable=True, seq=self._next_seq())
+            )
+
+            # Fast re-bind any terminals already seen in an earlier session (does not stop
+            # newly added / unseen terminals from emitting CMD 0x09 during the F0 sweep!)
+            for tid in tuple(self._bind_terminals):
+                if self._stop_event.is_set():
+                    return
+                if tid in self._session_bound:
+                    continue
+                await self._bind_if_needed(tid)
+                await self._pump_for(reader, parser, self.bind_interval)
+
+            # Non-blocking background timer cleanly closes CMD 0xFE 0x10 after RS-485 F0 sweep
+            close_disc_task = asyncio.create_task(
+                _close_discovery_later(self.state.coord_id, self.discovery_window)
+            )
+
+            self.state.ready = True
+            self._session_was_ready = True
+            self._ready_event.set()
+            self._notify()
+            _LOGGER.info(
+                "ThinkHome P9S session ready (host=%s, coord=%s; live RS-485 discovery active for %.0fs)",
+                self.host,
+                self.state.coord_id,
+                self.discovery_window,
+            )
+
+            # Step 3: Steady-state push/heartbeat/dynamic-discovery loop
+            while not self._stop_event.is_set():
+                try:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=self.read_timeout)
+                except asyncio.TimeoutError as err:
+                    raise TimeoutError(
+                        f"No traffic/heartbeat from P9S for {self.read_timeout}s"
+                    ) from err
+                if not chunk:
+                    raise ConnectionError("P9S TCP peer closed")
+                for frame in parser.feed(chunk):
+                    await self._handle_frame(frame)
+        finally:
+            if close_disc_task is not None:
+                close_disc_task.cancel()
+                try:
+                    await close_disc_task
+                except asyncio.CancelledError:
+                    pass
+            if discovery_opened and self.state.coord_id and not writer.is_closing():
+                try:
+                    await self._send_raw(
+                        build_cmdfe_discovery(
+                            self.state.coord_id, enable=False, seq=self._next_seq()
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            self._cancel_pending_acks(ConnectionError("P9S connection dropped"))
+            self.state.connected = False
+            self.state.ready = False
+            self._ready_event.clear()
+            self._writer = None
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+            self._notify()
+
+    async def _run_loop(self) -> None:
+        consecutive_failures = 0
+        while not self._stop_event.is_set():
+            self._session_was_ready = False
+            try:
+                await self._run_single_session()
+                consecutive_failures = 0
+            except asyncio.CancelledError:
+                raise
+            except _WrongGatewayError as err:
+                _LOGGER.warning("%s; triggering immediate DHCP IP re-discovery", err)
+                found = await self._try_rediscover_host(force=True)
+                if found:
+                    consecutive_failures = 0
+                    continue
+                consecutive_failures += 1
+                delay = self.reconnect_delays[min(consecutive_failures - 1, len(self.reconnect_delays) - 1)]
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    continue
+            except Exception as err:  # noqa: BLE001
+                if self._session_was_ready:
+                    consecutive_failures = 1
+                else:
+                    consecutive_failures += 1
+                delay = self.reconnect_delays[min(consecutive_failures - 1, len(self.reconnect_delays) - 1)]
+                _LOGGER.warning(
+                    "ThinkHome P9S connection lost/failed (%s, attempt=%d); retrying in %.1fs",
+                    err,
+                    consecutive_failures,
+                    delay,
+                )
+                if consecutive_failures >= self.rediscover_after_failures:
+                    found = await self._try_rediscover_host(force=False)
+                    if found:
+                        consecutive_failures = 0
+                        continue
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    continue
