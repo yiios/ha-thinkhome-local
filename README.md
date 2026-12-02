@@ -2,7 +2,7 @@
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/)
 [![IoT Class: Local Push](https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg)](https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push)
-[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](custom_components/thinkhome_p9s/manifest.json)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)](custom_components/thinkhome_p9s/manifest.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **拯救已倒闭的智轩（ThinkHome）智能家居！**
@@ -37,7 +37,7 @@
 
 ---
 
-## 目前已支持的设备（v0.6.0 全品类 + K8pro 时间与显示规则支持）
+## 目前已支持的设备（v0.7.0 全品类 + K8pro 时间、显示规则与物理按键动态绑定）
 
 只要接在 ThinkHome P9S 网关下面，以下设备装上即可自动识别并控制（完全向后兼容 `v0.4.3` 所有实体与 HomeKit 映射）：
 
@@ -47,7 +47,7 @@
 | **调光 / 双色温 / DALI** | DIMMER / CCT / DALI (`0x12`) | 亮度 `0–100%` + 色温 `2700–6500K` 无极调节（`light`） |
 | **RGBW 彩光灯带** | RGBW-2CH (`0x19` / `0x000D`) | RGB 彩光、亮度、双字节色温调节（`light`） |
 | **智能断路器 / 空开** | P9C (`0x11` + `0x39`) | 远程通断电 + 电压/电流/功率/电量/功率因数/频率/温度 |
-| **墙面环境面板** | K8pro / 空气盒子 (`0x32` + `0x62`) | 温度（含负温）、湿度、光照度、PM2.5/CO₂/VOC/甲醛/PM10；**自动 + 手动同步面板时间**（`CMD 0x08 sub 3`）；屏幕显示时间/温度/电量开关（`op=0xA1`）、全屋夜间显示规则（`op=0xA3`）、背光与指示灯 RGB 配色（`op=0xA4`/`0xA5`，标记为 `EntityCategory.CONFIG`，不污染 HomeKit） |
+| **墙面环境面板** | K8pro / 空气盒子 (`0x32` + `0x61` + `0x62`) | 温度（含负温）、湿度、光照度、PM2.5/CO₂/VOC/甲醛/PM10；**自动 + 手动同步面板时间**（`CMD 0x08 sub 3`）；屏幕显示时间/温度/电量开关（`op=0xA1`）、全屋夜间显示规则（`op=0xA3`）、背光与指示灯 RGB 配色（`op=0xA4`/`0xA5`）；**物理按键动态绑定/解绑/学习模式/指示灯控制与 HA 虚拟按键事件（`0x61`）** + **屏幕内置空调/地暖/新风绑定（`op=0xA0`）**（配置与诊断实体不污染 HomeKit） |
 | **中央空调 / VRF** | P9X-KT (`0x15`) | 开关机、制冷/制热/除湿/送风/自动、风速、摆风风向、调温（自动过滤空槽） |
 | **中央地暖** | P9X-DN (`0x16`) | 开关机（自动处理线缆反相）、`0.5°C` 步进调温、室温与水阀状态回显 |
 | **中央新风 / 全热交换** | P9X-XF (`0x17`) | 开关、4 档风速、6 种模式（自动/换气/全热/旁通/睡眠/除湿）+ 内置 PM2.5/CO₂（`fan`） |
@@ -55,7 +55,7 @@
 | **电动窗帘 / 百叶帘** | P9X-CL (`0x21` / `0x22`) | 开、关、暂停、开合度 `0–100%` + 百叶角度调节（`cover`） |
 | **安防传感器 / 布撤防** | SECURITY (`0x31`) | 触发报警/电量（`binary_sensor`）+ `sel=0x0F` 布撤防服务 |
 | **智能门锁 (F1)** | 门锁 (`0x91`, `sel=0x0F`) | 门锁开关控制（`lock`） |
-| **面板场景 & 原始透传** | `0x41`/`0x51` + 任意未知族 | HA 服务：`sync_time` / `set_panel_display` / `set_panel_light` / `send_raw_command` / `trigger_keypad_scene` / `set_security_arm` / `query_device` |
+| **面板按键绑定 & 原始透传** | `0x41`/`0x51`/`0x61` + 任意未知族 | HA 服务：`bind_panel_key` / `unbind_panel_key` / `start_panel_key_learning` / `cancel_panel_key_learning` / `set_panel_key_led` / `bind_panel_climate` / `sync_time` / `set_panel_display` / `set_panel_light` / `send_raw_command` / `trigger_keypad_scene` / `set_security_arm` / `query_device`；虚拟按键事件 `thinkhome_p9s_button_press` |
 | **主网关诊断** | P9S | 网关在线状态、当前 IP、已发现设备数等诊断信息 |
 
 *(已在 Home Assistant `2026.11.2` + Apple HomeKit Bridge 实机验证通过，重启 HA 后实体和 HomeKit 房间归属均能正常保持。)*

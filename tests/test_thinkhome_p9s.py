@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.6.0).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.0).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -810,7 +810,11 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len([e for e in switches_added if isinstance(e, switch_mod.ThinkHomeRelaySwitch)]), 2)
             self.assertEqual(len([e for e in switches_added if isinstance(e, switch_mod.ThinkHomePanelDisplaySwitch)]), 3)
             self.assertGreaterEqual(client.state.time_sync_count, 1)
-            self.assertEqual(len(sensors_added), 14)
+            self.assertEqual(len(sensors_added), 15)  # 14 original + 1 K8pro diagnostic panel_bindings sensor
+            self.assertEqual(
+                len([e for e in sensors_added if e._spec.key == "panel_bindings"]),
+                1,
+            )
             self.assertEqual(len(climates_added), 6)
             self.assertEqual(len(covers_added), 2)
 
@@ -1458,6 +1462,272 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ha_exc):
             await switches[0].async_turn_on()
         await btn.async_press()  # clock sync remains safe & allowed
+
+
+class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
+    """Verify K8pro physical button dynamic binding (0x61) & HVAC screen binding (0x62 op=0xA0)."""
+
+    def test_global_ch_table_and_golden_tx_frames(self) -> None:
+        from custom_components.thinkhome_p9s.const import (
+            HW_TYPE_DIMMER_4CH,
+            HW_TYPE_DIMMER_8CH,
+            HW_TYPE_P8C,
+            HW_TYPE_P9C,
+            HW_TYPE_P9C_3P,
+            HW_TYPE_RGBW_2CH,
+            HW_TYPE_SWITCH_3CH,
+            PANEL_CLIMATE_TYPE_AC,
+            PANEL_CURTAIN_ACTION_CLOSE,
+            PANEL_GESTURE_LONG,
+            PANEL_GESTURE_SINGLE,
+            PANEL_TARGET_CURTAIN,
+            PANEL_TARGET_HA_EVENT,
+            PANEL_TARGET_LOCAL_SCENE,
+            PANEL_TARGET_SWITCH,
+        )
+        from custom_components.thinkhome_p9s.protocol import (
+            build_cmd10_panel_climate_bind,
+            build_cmd10_panel_key_bind,
+            build_cmd10_panel_key_learn_cancel,
+            build_cmd10_panel_key_learn_start,
+            build_cmd10_panel_key_led,
+            build_cmd10_panel_key_unbind,
+            terminal_to_global_ch,
+        )
+
+        # Verify firmware-exact global_ch formulas (FUN_08009cb8 + FUN_0801a60c)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_P8C, 1, 1), 9)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_P8C, 1, 3), 11)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_P8C, 4, 8), 40)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_P9C, 1, 1), 0x63)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_P9C, 8, 1), 0x6A)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_P9C, 26, 1), 0x7C)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_P9C_3P, 1, 1), 0x83)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_DIMMER_4CH, 1, 1), 0x53)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_RGBW_2CH, 1, 1), 0x87)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_DIMMER_8CH, 1, 1), 0x97)
+        self.assertEqual(terminal_to_global_ch(HW_TYPE_SWITCH_3CH, 1, 1), 0xB7)
+        self.assertIsNone(terminal_to_global_ch(HW_TYPE_P8C, 1, 9))
+
+        host = "001AE10499998888"
+        k8 = "101BE203CCCC0001"
+        p8c = "081BE101AAAA0001"
+        ac = "162BE40DDDDD0001"
+
+        f_sw = build_cmd10_panel_key_bind(0x71, k8, PANEL_TARGET_SWITCH, 0x0B, 0x00, 1, PANEL_GESTURE_SINGLE)
+        self.assertEqual(len(f_sw), 31)
+        self.assertEqual(f_sw.hex().upper(), "5AA571181000101BE203CCCC0001000000000F61000001100B000101B85BB5")
+
+        f_ev = build_cmd10_panel_key_bind(0x72, k8, PANEL_TARGET_HA_EVENT, 0, 0, 2, PANEL_GESTURE_LONG)
+        self.assertEqual(f_ev.hex().upper(), "5AA572181000101BE203CCCC0001000000000F610000013000000203A05BB5")
+
+        f_un = build_cmd10_panel_key_unbind(0x73, k8, 1, PANEL_GESTURE_SINGLE)
+        self.assertEqual(f_un.hex().upper(), "5AA573181000101BE203CCCC0001000000000F610000023000000101A25BB5")
+
+        f_ls = build_cmd10_panel_key_learn_start(0x74, p8c, PANEL_TARGET_SWITCH, 3, 0)
+        self.assertEqual(f_ls.hex().upper(), "5AA574181000081BE101AAAA0001000000000F610000011003000000115BB5")
+
+        f_lc = build_cmd10_panel_key_learn_cancel(0x75, host)
+        self.assertEqual(f_lc.hex().upper(), "5AA575181000001AE10499998888000000000F6100000430000000000A5BB5")
+
+        f_led = build_cmd10_panel_key_led(0x76, k8, 2, True)
+        self.assertEqual(len(f_led), 34)
+        self.assertEqual(f_led.hex().upper(), "5AA5761B1000101BE203CCCC0001000000000F610003020100000000000001CF5BB5")
+
+        f_cl = build_cmd10_panel_climate_bind(0x77, k8, PANEL_CLIMATE_TYPE_AC, ac, 2, bind=True)
+        self.assertEqual(len(f_cl), 39)
+        self.assertEqual(
+            f_cl.hex().upper(),
+            "5AA577201000101BE203CCCC0001000000000F62000001A00101162BE40DDDDD00010200435BB5",
+        )
+
+        # Curtain + Local scene validation
+        f_cur = build_cmd10_panel_key_bind(0x78, k8, PANEL_TARGET_CURTAIN, 2, PANEL_CURTAIN_ACTION_CLOSE, 3, 1)
+        self.assertEqual(f_cur[23:28], bytes([0x20, 2, 3, 3, 1]))
+        f_sc = build_cmd10_panel_key_bind(0x79, k8, PANEL_TARGET_LOCAL_SCENE, 5, 0, 4, 2)
+        self.assertEqual(f_sc[23:28], bytes([0x60, 5, 0, 4, 2]))
+
+    def test_rx_decode_key_bind_led_virtual_press_and_climate_bind(self) -> None:
+        from custom_components.thinkhome_p9s.const import (
+            HW_TYPE_P8C,
+            PANEL_CLIMATE_TYPE_AC,
+            PANEL_GESTURE_LONG,
+            PANEL_GESTURE_SINGLE,
+            PANEL_TARGET_SWITCH,
+        )
+
+        parser = StreamParser5A()
+        store = P9SStateStore()
+        k8 = "101BE203CCCC0001"
+        p8c = "081BE101AAAA0001"
+        ac = "162BE40DDDDD0001"
+        host = "001AE10499998888"
+
+        t_p8c = store._ensure_discovered(p8c)
+        t_p8c.hw_type = HW_TYPE_P8C
+        t_p8c.physical_num = 1
+
+        # 1. Learning completion ACK: sub=0x1F fam=0x61 body=00 00 01 10 0B 00 01 01
+        store.panel_learning_active = True
+        store.panel_learning_target = {"target_tid": p8c, "target_channel": 3, "label": "客厅主灯"}
+        f1 = build_5a(1, 0x90, bytes.fromhex(k8 + "FFFE011F61000001100B000101"))
+        evs = store.apply_frame(parser.feed(f1)[0])
+        self.assertEqual(evs[0]["type"], "panel_key_bind")
+        self.assertTrue(evs[0]["learned"])
+        self.assertFalse(store.panel_learning_active)
+        kb = store.panel_key_bindings[(k8, 1, PANEL_GESTURE_SINGLE)]
+        self.assertEqual(kb.target_type, PANEL_TARGET_SWITCH)
+        self.assertEqual(kb.target_arg1, 0x0B)
+        self.assertEqual(kb.target_tid, p8c)
+        self.assertEqual(kb.target_channel, 3)
+        self.assertEqual(kb.label, "客厅主灯")
+
+        # 2. LED ACK (body[:2] == 00 03 -> must NOT be dropped by 00 00 guard!)
+        f2 = build_5a(2, 0x90, bytes.fromhex(k8 + "FFFE011F610003020100000000000001"))
+        evs = store.apply_frame(parser.feed(f2)[0])
+        self.assertEqual(evs[0]["type"], "panel_key_led")
+        self.assertIs(store.panel_key_leds[(k8, 2)], True)
+
+        # 3. Virtual HA button press: sub=0x81 fam=0x61 body=00 00 02 00 00 00 03 00
+        f3 = build_5a(3, 0x90, bytes.fromhex(k8 + "FFFE0181610000020000000300"))
+        evs = store.apply_frame(parser.feed(f3)[0])
+        self.assertEqual(evs[0]["type"], "panel_button_press")
+        self.assertEqual(evs[0]["key_num"], 2)
+        self.assertEqual(evs[0]["gesture"], PANEL_GESTURE_LONG)
+        self.assertEqual(evs[0]["gesture_name"], "long")
+        self.assertEqual(store.last_panel_button_event["key_num"], 2)
+
+        # 4. Climate screen bind ACK: sub=0x1F fam=0x62 op=0xA0
+        f4 = build_5a(4, 0x90, bytes.fromhex(k8 + "FFFE011F62000001A00101" + ac + "0200"))
+        evs = store.apply_frame(parser.feed(f4)[0])
+        self.assertEqual(evs[0]["type"], "panel_climate_bind")
+        cb = store.panel_climate_bindings[(k8, PANEL_CLIMATE_TYPE_AC)]
+        self.assertTrue(cb.bound)
+        self.assertEqual(cb.target_tid, ac)
+        self.assertEqual(cb.route, 2)
+
+        # 5. Export & reload persistence round-trip
+        dumped = store.export_panel_bindings()
+        store2 = P9SStateStore()
+        store2.load_panel_bindings(dumped)
+        self.assertIn((k8, 1, 1), store2.panel_key_bindings)
+        self.assertEqual(store2.panel_key_bindings[(k8, 1, 1)].label, "客厅主灯")
+        self.assertEqual(store2.panel_climate_bindings[(k8, 1)].route, 2)
+
+        # 6. Unbind ACK + cancel learn ACK + ensure zero raw_devices pollution
+        f5 = build_5a(5, 0x90, bytes.fromhex(k8 + "FFFE011F610000023000000101"))
+        store.apply_frame(parser.feed(f5)[0])
+        self.assertNotIn((k8, 1, 1), store.panel_key_bindings)
+        store.panel_learning_active = True
+        f6 = build_5a(6, 0x90, bytes.fromhex(host + "FFFE011F610000043000000000"))
+        store.apply_frame(parser.feed(f6)[0])
+        self.assertFalse(store.panel_learning_active)
+        self.assertEqual(len(store.raw_devices), 0)
+
+    async def test_client_panel_binding_flows_sensor_and_events(self) -> None:
+        from custom_components.thinkhome_p9s.const import (
+            HW_TYPE_K8PRO,
+            HW_TYPE_P8C,
+            HW_TYPE_P9S,
+            PANEL_CLIMATE_TYPE_FLOOR,
+            PANEL_GESTURE_DOUBLE,
+            PANEL_TARGET_HA_EVENT,
+            PANEL_TARGET_SWITCH,
+        )
+
+        pkg = importlib.import_module("custom_components.thinkhome_p9s")
+        sensor_mod = importlib.import_module("custom_components.thinkhome_p9s.sensor")
+        ent_cat = sys.modules["homeassistant.helpers.entity"].EntityCategory
+
+        coord = "001AC10499998888"
+        host = "001AE10499998888"
+        k8 = "101BE203CCCC0001"
+        p8c = "081BE101AAAA0001"
+        dn = "162BE504EEEE0001"
+
+        client = P9SClient("192.168.1.99", 3030)
+        client.state.connected = True
+        client.state.ready = True
+        client.state.coord_id = coord
+        client.state.host_tid = host
+        sent: list[bytes] = []
+
+        class _DummyWriter:
+            def is_closing(self) -> bool:
+                return False
+
+        client._writer = _DummyWriter()  # type: ignore[assignment]
+
+        async def _capture(raw: bytes) -> None:
+            sent.append(raw)
+
+        client._send_raw = _capture  # type: ignore[method-assign]
+        t_host = client.state._ensure_discovered(host)
+        t_host.hw_type = HW_TYPE_P9S
+        t_k8 = client.state._ensure_discovered(k8)
+        t_k8.hw_type = HW_TYPE_K8PRO
+        t_k8.physical_num = 1
+        t_p8c = client.state._ensure_discovered(p8c)
+        t_p8c.hw_type = HW_TYPE_P8C
+        t_p8c.physical_num = 1
+        client._session_bound.update({k8, p8c})
+
+        received_events: list[dict] = []
+        client.add_event_listener(received_events.append)
+
+        # Direct bind switch auto-resolves P8C phy=1 ch=4 -> global_ch=12 (0x0C)
+        await client.async_bind_panel_key(
+            k8, 3, PANEL_TARGET_SWITCH, target_tid=p8c, channel=4, label="餐吊灯", wait_ack=False
+        )
+        self.assertEqual(sent[-1][19], 0x61)
+        self.assertEqual(sent[-1][22:28], bytes([0x01, 0x10, 0x0C, 0x00, 0x03, 0x01]))
+
+        # Start learning for HA event -> auto-binds slot0 host_tid first, then sends fam=0x61
+        sent.clear()
+        await client.async_start_panel_key_learning(PANEL_TARGET_HA_EVENT, label="回家模式")
+        self.assertIn(host, client._session_bound)
+        self.assertEqual(sent[0][4], 0x0A)
+        self.assertEqual(sent[1][19], 0x61)
+        self.assertEqual(sent[1][22:28], bytes([0x01, 0x30, 0x00, 0x00, 0x00, 0x00]))
+        self.assertTrue(client.state.panel_learning_active)
+
+        # Cancel learning -> op=0x04 on host_tid
+        await client.async_cancel_panel_key_learning(wait_ack=False)
+        self.assertEqual(sent[-1][22:28], bytes([0x04, 0x30, 0x00, 0x00, 0x00, 0x00]))
+        self.assertFalse(client.state.panel_learning_active)
+
+        # Set key LED + bind floor heat screen
+        await client.async_set_panel_key_led(k8, 3, True, wait_ack=False)
+        self.assertEqual(sent[-1][21], 0x03)
+        self.assertEqual(sent[-1][30], 0x01)
+        await client.async_bind_panel_climate(k8, PANEL_CLIMATE_TYPE_FLOOR, dn, route=1, wait_ack=False)
+        self.assertEqual(sent[-1][19], 0x62)
+        self.assertEqual(sent[-1][23], 0xA0)
+
+        # Simulate virtual button press -> fires event listener
+        parser = StreamParser5A()
+        press_fr = build_5a(9, 0x90, bytes.fromhex(k8 + "FFFE0181610000030000000200"))
+        await client._handle_frame(parser.feed(press_fr)[0])
+        self.assertTrue(
+            any(
+                e.get("type") == "panel_button_press"
+                and e.get("key_num") == 3
+                and e.get("gesture") == PANEL_GESTURE_DOUBLE
+                for e in received_events
+            )
+        )
+
+        # Diagnostic sensor reflects 1 key binding + 1 climate binding = 2
+        runtime = pkg.ThinkHomeRuntime(client=client, coord_id=coord, read_only=False)
+        sensors: list = []
+        sensor_mod.DynamicSensorManager(runtime, sensors.extend).sync_live_entities()
+        bind_sensor = next(e for e in sensors if e._spec.key == "panel_bindings")
+        self.assertEqual(bind_sensor.entity_category, ent_cat.DIAGNOSTIC)
+        self.assertEqual(bind_sensor.native_value, 2)
+        attrs = bind_sensor.extra_state_attributes
+        self.assertEqual(len(attrs["key_bindings"]), 1)
+        self.assertEqual(len(attrs["climate_bindings"]), 1)
+        self.assertEqual(attrs["last_button_press"]["gesture_name"], "double")
 
 
 if __name__ == "__main__":

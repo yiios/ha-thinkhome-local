@@ -48,13 +48,16 @@ FAM_ENV_SENSOR = 0x32
 FAM_METER = 0x39
 FAM_KEYPAD_10 = 0x41
 FAM_KEYPAD_15 = 0x51
+FAM_PANEL_BIND = 0x61    # sel=0x0F sub=0/3: K8pro/panel physical key binding, learning, LED, & virtual key press (0x81)
 FAM_PANEL_SYNC = 0x62
+FAM_PANEL_BIND_EXT = 0x64
 FAM_IR = 0x71
 FAM_F1F2 = 0x91        # sel=0x0F, d18=0xD1 (smart lock / F1) or 0xD2 (power limit)
 FAM_SCENE_PROG = 0x92  # sel=0x0F, 18B scene table upload (FUN_0800a83c)
 
 # Hardware type codes returned by P9S CMD 0x07 subtype 5 (firmware + live-verified)
 HW_TYPE_RELAY_8CH_A = 0x0005
+HW_TYPE_SWITCH_3CH = 0x0007
 HW_TYPE_DIMMER_4CH = 0x0009
 HW_TYPE_BREAKER_A = 0x000A
 HW_TYPE_P8C = 0x000B
@@ -67,6 +70,7 @@ HW_TYPE_SECURITY = 0x0015
 HW_TYPE_PANEL_16 = 0x0016
 HW_TYPE_DIMMER_CCT = 0x0017
 HW_TYPE_P9C = 0x001A
+HW_TYPE_P9C_3P = 0x001B
 HW_TYPE_P9S = 0x0038
 HW_TYPE_PANEL_TOUCH = 0x0057
 HW_TYPE_P9X_KT = 0x0080
@@ -75,17 +79,136 @@ HW_TYPE_P9X_XF = 0x0082
 HW_TYPE_P9X_YY = 0x0083
 HW_TYPE_P9X_CL = 0x0084
 
-BREAKER_HW_TYPES: frozenset[int] = frozenset({HW_TYPE_P9C, HW_TYPE_BREAKER_A, HW_TYPE_BREAKER_C})
+BREAKER_HW_TYPES: frozenset[int] = frozenset({HW_TYPE_P9C, HW_TYPE_P9C_3P, HW_TYPE_BREAKER_A, HW_TYPE_BREAKER_C})
 DIMMER_HW_TYPES: frozenset[int] = frozenset(
     {HW_TYPE_DIMMER_4CH, HW_TYPE_DIMMER_8CH, HW_TYPE_DIMMER_DALI, HW_TYPE_DIMMER_CCT}
 )
 PANEL_HW_TYPES: frozenset[int] = frozenset({HW_TYPE_K8PRO, HW_TYPE_PANEL_16})
 
-# K8pro / Wall panel display rules (family 0x62, sel=0x0F TX / sub=0x1F RX; firmware FUN_0800adf4 + live-verified)
-PANEL_OP_SHOW_ITEM = 0xA1    # Per-K8pro screen display toggle (payload: [0x01=ON|0x02=OFF, item_id])
-PANEL_OP_NIGHT_MODE = 0xA3   # Global night/indicator display rule (target=coord_id/slot0, payload: [0x00, mode])
-PANEL_OP_BG_COLOR = 0xA4     # Global panel backlight RGB color (7-bit 0..127, payload: [0x00, R7, G7, B7])
-PANEL_OP_IND_COLOR = 0xA5    # Global panel button indicator RGB color (7-bit 0..127, payload: [0x00, R7, G7, B7])
+# K8pro / Wall panel display & climate-binding rules (family 0x62, sel=0x0F TX / sub=0x1F RX; firmware FUN_0800adf4)
+PANEL_OP_CLIMATE_BIND = 0xA0  # Per-K8pro built-in HVAC screen binding (AC=1 / Floor=2 / FreshAir=3)
+PANEL_OP_SHOW_ITEM = 0xA1     # Per-K8pro screen display toggle (payload: [0x01=ON|0x02=OFF, item_id])
+PANEL_OP_NIGHT_MODE = 0xA3    # Global night/indicator display rule (target=coord_id/slot0, payload: [0x00, mode])
+PANEL_OP_BG_COLOR = 0xA4      # Global panel backlight RGB color (7-bit 0..127, payload: [0x00, R7, G7, B7])
+PANEL_OP_IND_COLOR = 0xA5     # Global panel button indicator RGB color (7-bit 0..127, payload: [0x00, R7, G7, B7])
+
+PANEL_CLIMATE_TYPE_AC = 0x01
+PANEL_CLIMATE_TYPE_FLOOR = 0x02
+PANEL_CLIMATE_TYPE_FRESH_AIR = 0x03
+
+PANEL_CLIMATE_TYPE_MAP: dict[int, str] = {
+    PANEL_CLIMATE_TYPE_AC: "ac",
+    PANEL_CLIMATE_TYPE_FLOOR: "floor_heat",
+    PANEL_CLIMATE_TYPE_FRESH_AIR: "fresh_air",
+}
+NAME_TO_PANEL_CLIMATE_TYPE: dict[str, int] = {
+    "ac": PANEL_CLIMATE_TYPE_AC,
+    "空调": PANEL_CLIMATE_TYPE_AC,
+    "中央空调": PANEL_CLIMATE_TYPE_AC,
+    "floor_heat": PANEL_CLIMATE_TYPE_FLOOR,
+    "floor": PANEL_CLIMATE_TYPE_FLOOR,
+    "地暖": PANEL_CLIMATE_TYPE_FLOOR,
+    "fresh_air": PANEL_CLIMATE_TYPE_FRESH_AIR,
+    "新风": PANEL_CLIMATE_TYPE_FRESH_AIR,
+}
+
+# K8pro / Wall panel physical button dynamic binding (family 0x61, sel=0x0F TX / sub=0x1F & 0x81 RX; firmware FUN_08009cb8)
+PANEL_BIND_SUB_KEY = 0x00         # 5B payload: [target_type, arg1, arg2, key_num(1..10), gesture]
+PANEL_BIND_SUB_LED = 0x03         # 9B payload: [key_num(1..10), 0x01, 0..0, on_off]
+
+PANEL_BIND_OP_BIND = 0x01         # Bind key (key_num>0) or enter ~30s learning mode (key_num=0) -> internal 0x41
+PANEL_BIND_OP_UNBIND = 0x02       # Clear key binding (key_num>0) -> internal 0x42
+PANEL_BIND_OP_PRESS5 = 0x03       # Gesture-5 key event -> internal 0x43
+PANEL_BIND_OP_CANCEL_LEARN = 0x04 # Cancel learning mode (host_tid, key_num=0) -> internal 0x44
+PANEL_BIND_OP_GLOBAL_CFG = 0x05   # Global binding enable -> internal 0x45
+
+PANEL_TARGET_SWITCH = 0x10        # Switch / Light / P8C / P9C / Dimmer / RGBW / 3ch relay
+PANEL_TARGET_CURTAIN = 0x20       # Motorized curtain (P9X-CL: arg1=route, arg2=1:open/2:stop/3:close)
+PANEL_TARGET_HA_EVENT = 0x30      # Virtual HA button trigger (pushes CMD 0x90 sub=0x81 fam=0x61 on press)
+PANEL_TARGET_DIMMER = 0x40        # Dimmer brightness channel
+PANEL_TARGET_CCT = 0x50           # Color temp channel
+PANEL_TARGET_LOCAL_SCENE = 0x60   # P9S local hardware scene (arg1=scene_id 1..64)
+
+PANEL_TARGET_TYPE_MAP: dict[int, str] = {
+    PANEL_TARGET_SWITCH: "switch",
+    PANEL_TARGET_CURTAIN: "curtain",
+    PANEL_TARGET_HA_EVENT: "ha_event",
+    PANEL_TARGET_DIMMER: "dimmer",
+    PANEL_TARGET_CCT: "cct",
+    PANEL_TARGET_LOCAL_SCENE: "local_scene",
+}
+NAME_TO_PANEL_TARGET_TYPE: dict[str, int] = {
+    "switch": PANEL_TARGET_SWITCH,
+    "light": PANEL_TARGET_SWITCH,
+    "relay": PANEL_TARGET_SWITCH,
+    "开关": PANEL_TARGET_SWITCH,
+    "灯光": PANEL_TARGET_SWITCH,
+    "curtain": PANEL_TARGET_CURTAIN,
+    "窗帘": PANEL_TARGET_CURTAIN,
+    "ha_event": PANEL_TARGET_HA_EVENT,
+    "event": PANEL_TARGET_HA_EVENT,
+    "virtual": PANEL_TARGET_HA_EVENT,
+    "虚拟按键": PANEL_TARGET_HA_EVENT,
+    "dimmer": PANEL_TARGET_DIMMER,
+    "调光": PANEL_TARGET_DIMMER,
+    "cct": PANEL_TARGET_CCT,
+    "色温": PANEL_TARGET_CCT,
+    "local_scene": PANEL_TARGET_LOCAL_SCENE,
+    "scene": PANEL_TARGET_LOCAL_SCENE,
+    "本地场景": PANEL_TARGET_LOCAL_SCENE,
+}
+
+PANEL_CURTAIN_ACTION_OPEN = 0x01
+PANEL_CURTAIN_ACTION_STOP = 0x02
+PANEL_CURTAIN_ACTION_CLOSE = 0x03
+PANEL_CURTAIN_ACTION_MAP: dict[int, str] = {
+    PANEL_CURTAIN_ACTION_OPEN: "open",
+    PANEL_CURTAIN_ACTION_STOP: "stop",
+    PANEL_CURTAIN_ACTION_CLOSE: "close",
+}
+NAME_TO_PANEL_CURTAIN_ACTION: dict[str, int] = {
+    "open": PANEL_CURTAIN_ACTION_OPEN,
+    "开": PANEL_CURTAIN_ACTION_OPEN,
+    "打开": PANEL_CURTAIN_ACTION_OPEN,
+    "stop": PANEL_CURTAIN_ACTION_STOP,
+    "停": PANEL_CURTAIN_ACTION_STOP,
+    "暂停": PANEL_CURTAIN_ACTION_STOP,
+    "close": PANEL_CURTAIN_ACTION_CLOSE,
+    "关": PANEL_CURTAIN_ACTION_CLOSE,
+    "关闭": PANEL_CURTAIN_ACTION_CLOSE,
+}
+
+PANEL_GESTURE_SINGLE = 0x01
+PANEL_GESTURE_DOUBLE = 0x02
+PANEL_GESTURE_LONG = 0x03
+PANEL_GESTURE_QUAD = 0x04
+PANEL_GESTURE_RELEASE = 0xF0
+
+PANEL_GESTURE_MAP: dict[int, str] = {
+    PANEL_GESTURE_SINGLE: "single",
+    PANEL_GESTURE_DOUBLE: "double",
+    PANEL_GESTURE_LONG: "long",
+    PANEL_GESTURE_QUAD: "quad",
+    PANEL_GESTURE_RELEASE: "release",
+}
+NAME_TO_PANEL_GESTURE: dict[str, int] = {
+    "single": PANEL_GESTURE_SINGLE,
+    "click": PANEL_GESTURE_SINGLE,
+    "单击": PANEL_GESTURE_SINGLE,
+    "短按": PANEL_GESTURE_SINGLE,
+    "double": PANEL_GESTURE_DOUBLE,
+    "双击": PANEL_GESTURE_DOUBLE,
+    "long": PANEL_GESTURE_LONG,
+    "长按": PANEL_GESTURE_LONG,
+    "quad": PANEL_GESTURE_QUAD,
+    "四击": PANEL_GESTURE_QUAD,
+    "release": PANEL_GESTURE_RELEASE,
+    "释放": PANEL_GESTURE_RELEASE,
+}
+
+EVENT_PANEL_BUTTON_PRESS = "thinkhome_p9s_button_press"
+STORAGE_KEY_BINDINGS = "thinkhome_p9s_panel_bindings"
+STORAGE_VERSION_BINDINGS = 1
 
 PANEL_ITEM_POWER = 0x01      # 显示电量 (RS-485 reg 0x11)
 PANEL_ITEM_TEMP = 0x03       # 显示温度 (RS-485 reg 0x12)

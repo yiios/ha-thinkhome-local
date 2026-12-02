@@ -45,6 +45,7 @@ class ThinkHomeSensorSpec:
     unit: str | None = None
     entity_category: EntityCategory | None = None
     is_gateway: bool = False
+    attrs_fn: Callable[[P9SStateStore], dict[str, Any]] | None = None
 
 
 class DynamicSensorManager:
@@ -309,6 +310,57 @@ class DynamicSensorManager:
                     ),
                 )
 
+        # 4. Per-K8pro diagnostic sensor exposing recorded button & climate bindings (EntityCategory.DIAGNOSTIC)
+        for tid, term in list(self._runtime.terminals.items()):
+            if term.hw_type in (HW_TYPE_K8PRO, HW_TYPE_PANEL_16):
+                def _binding_count(s: P9SStateStore, t: str = tid) -> int:
+                    kb = sum(1 for (p, _, _) in s.panel_key_bindings if p == t)
+                    cb = sum(1 for (p, _) in s.panel_climate_bindings if p == t)
+                    return kb + cb
+
+                def _binding_attrs(s: P9SStateStore, t: str = tid) -> dict[str, Any]:
+                    kbs = [
+                        b.to_dict()
+                        for (p, _, _), b in sorted(s.panel_key_bindings.items())
+                        if p == t
+                    ]
+                    cbs = [
+                        b.to_dict()
+                        for (p, _), b in sorted(s.panel_climate_bindings.items())
+                        if p == t
+                    ]
+                    leds = {
+                        str(k): v
+                        for (p, k), v in sorted(s.panel_key_leds.items())
+                        if p == t
+                    }
+                    last_ev = (
+                        s.last_panel_button_event
+                        if s.last_panel_button_event and s.last_panel_button_event.get("tid") == t
+                        else None
+                    )
+                    return {
+                        "key_bindings": kbs,
+                        "climate_bindings": cbs,
+                        "key_leds": leds,
+                        "learning_active": s.panel_learning_active,
+                        "learning_target": s.panel_learning_target,
+                        "last_button_press": last_ev,
+                    }
+
+                self._maybe_add_extra(
+                    new_specs,
+                    ThinkHomeSensorSpec(
+                        tid,
+                        "panel_bindings",
+                        "面板按键与温控绑定",
+                        _binding_count,
+                        state_class=SensorStateClass.MEASUREMENT,
+                        entity_category=EntityCategory.DIAGNOSTIC,
+                        attrs_fn=_binding_attrs,
+                    ),
+                )
+
         new_entities = [ThinkHomeSensor(self._runtime, spec) for spec in new_specs]
         if new_entities:
             self._async_add_entities(new_entities)
@@ -360,3 +412,9 @@ class ThinkHomeSensor(ThinkHomeEntity, RestoreEntity, SensorEntity):
         if live is not None:
             return live
         return self._restored_value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self._spec.attrs_fn is None:
+            return None
+        return self._spec.attrs_fn(self._client.state)

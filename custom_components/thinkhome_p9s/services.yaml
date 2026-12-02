@@ -238,3 +238,270 @@ set_panel_light:
       required: false
       selector:
         color_rgb:
+
+bind_panel_key:
+  name: 绑定 K8pro 物理按键
+  description: 直接将 K8pro 面板指定按键（1..10）与手势绑定到灯光/空开（自动换算 P9S 内部全局通道号）、窗帘、HA 虚拟按键事件（0x30）或 P9S 本地场景（1..64），写入 P9S Flash 断电持久化。
+  fields:
+    panel_tid:
+      name: K8pro 面板 TID
+      description: 16 位十六进制 K8pro 终端 ID
+      required: true
+      selector:
+        text:
+    key_num:
+      name: 物理按键号 (1..10)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 10
+          mode: box
+    gesture:
+      name: 触发手势
+      default: single
+      selector:
+        select:
+          options:
+            - "single"
+            - "double"
+            - "long"
+            - "quad"
+            - "release"
+    target_type:
+      name: 绑定目标类型
+      description: switch=灯光/空开/调光, curtain=窗帘, ha_event=HA 虚拟按键事件(thinkhome_p9s_button_press), local_scene=P9S 本地场景
+      required: true
+      default: switch
+      selector:
+        select:
+          options:
+            - "switch"
+            - "curtain"
+            - "ha_event"
+            - "local_scene"
+            - "dimmer"
+            - "cct"
+    target_tid:
+      name: 目标设备 TID（绑定灯光/空开时填写）
+      description: 例如 P8C 或 P9C 的 16 位终端 ID，插件自动换算全局通道号
+      required: false
+      selector:
+        text:
+    channel:
+      name: 目标通道号（P8C 为 1..8，P9C 为 1）
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    global_ch:
+      name: 手动指定 P9S 全局通道号（可选高级项）
+      description: 留空则按 target_tid + channel 自动换算
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 254
+          mode: box
+    route:
+      name: 窗帘路号（target_type=curtain 时填写）
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    curtain_action:
+      name: 窗帘动作（target_type=curtain 时填写）
+      default: open
+      selector:
+        select:
+          options:
+            - "open"
+            - "stop"
+            - "close"
+    scene_id:
+      name: 本地场景号（target_type=local_scene 时填写，1..64）
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    label:
+      name: 备注名称（可选，保存在 HA 本地绑定记录）
+      required: false
+      selector:
+        text:
+
+unbind_panel_key:
+  name: 解绑 K8pro 物理按键
+  description: 清除 K8pro 指定按键（1..10）和手势的绑定记录并从 P9S Flash 抹除。
+  fields:
+    panel_tid:
+      name: K8pro 面板 TID
+      required: true
+      selector:
+        text:
+    key_num:
+      name: 物理按键号 (1..10)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 10
+          mode: box
+    gesture:
+      name: 触发手势
+      default: single
+      selector:
+        select:
+          options:
+            - "single"
+            - "double"
+            - "long"
+            - "quad"
+            - "release"
+
+start_panel_key_learning:
+  name: 进入 K8pro 按键学习模式
+  description: 让 P9S 进入约 30 秒按键学习模式，随后走到墙边按一下目标 K8pro 物理键即可自动完成绑定并回传精确按键号。
+  fields:
+    coord_id:
+      name: 网关 Coord ID（可选）
+      required: false
+      selector:
+        text:
+    target_type:
+      name: 学习绑定目标类型
+      required: true
+      default: switch
+      selector:
+        select:
+          options:
+            - "switch"
+            - "curtain"
+            - "ha_event"
+            - "local_scene"
+    target_tid:
+      name: 目标设备 TID（target_type=switch 时必填）
+      required: false
+      selector:
+        text:
+    channel:
+      name: 目标通道号（P8C 为 1..8，P9C 为 1）
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    route:
+      name: 窗帘路号（target_type=curtain 时填写）
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    curtain_action:
+      name: 窗帘动作（target_type=curtain 时填写）
+      default: open
+      selector:
+        select:
+          options:
+            - "open"
+            - "stop"
+            - "close"
+    scene_id:
+      name: 本地场景号（target_type=local_scene 时填写，1..64）
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    label:
+      name: 备注名称（可选）
+      required: false
+      selector:
+        text:
+
+cancel_panel_key_learning:
+  name: 取消 K8pro 按键学习模式
+  description: 立即退出 P9S 当前的按键学习模式（CMD 0x10 sel=0x0F fam=0x61 op=0x04）。
+  fields:
+    coord_id:
+      name: 网关 Coord ID（可选）
+      required: false
+      selector:
+        text:
+
+set_panel_key_led:
+  name: 控制 K8pro 单个按键指示灯
+  description: 独立点亮或熄灭 K8pro 面板第 1..10 号按键的指示灯（fam=0x61 sub=0x03，适合配合 HA 虚拟按键做状态回显）。
+  fields:
+    panel_tid:
+      name: K8pro 面板 TID
+      required: true
+      selector:
+        text:
+    key_num:
+      name: 物理按键号 (1..10)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 10
+          mode: box
+    on:
+      name: 点亮指示灯
+      required: true
+      default: true
+      selector:
+        boolean:
+
+bind_panel_climate:
+  name: 绑定 K8pro 屏幕内置温控（空调/地暖/新风）
+  description: 动态绑定或解绑 K8pro 液晶屏温控页所控制的中央空调（P9X-KT）、地暖（P9X-DN）或新风（P9X-XF）分区（fam=0x62 op=0xA0）。
+  fields:
+    panel_tid:
+      name: K8pro 面板 TID
+      required: true
+      selector:
+        text:
+    climate_type:
+      name: 温控类型
+      required: true
+      default: ac
+      selector:
+        select:
+          options:
+            - "ac"
+            - "floor_heat"
+            - "fresh_air"
+    target_tid:
+      name: 目标温控主模块 TID（P9X-KT / P9X-DN / P9X-XF）
+      required: true
+      selector:
+        text:
+    route:
+      name: 分区/室内机路号 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    bind:
+      name: 绑定（关闭为解绑）
+      required: true
+      default: true
+      selector:
+        boolean:

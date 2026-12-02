@@ -21,13 +21,24 @@ from .const import (
     CURTAIN_VAL_STOP,
     DEFAULT_DISCOVERY_WINDOW_SECONDS,
     HW_TYPE_P9S,
+    PANEL_BIND_OP_BIND,
+    PANEL_BIND_OP_CANCEL_LEARN,
+    PANEL_BIND_OP_UNBIND,
+    PANEL_BIND_SUB_LED,
+    PANEL_CURTAIN_ACTION_OPEN,
+    PANEL_GESTURE_SINGLE,
     PANEL_ITEM_POWER,
     PANEL_ITEM_TEMP,
     PANEL_ITEM_TIME,
     PANEL_OP_BG_COLOR,
+    PANEL_OP_CLIMATE_BIND,
     PANEL_OP_IND_COLOR,
     PANEL_OP_NIGHT_MODE,
     PANEL_OP_SHOW_ITEM,
+    PANEL_TARGET_CURTAIN,
+    PANEL_TARGET_HA_EVENT,
+    PANEL_TARGET_LOCAL_SCENE,
+    PANEL_TARGET_SWITCH,
 )
 from .discovery import (
     ConnectionFactory,
@@ -69,7 +80,9 @@ from .protocol import (
     MUS_OP_TRANSPORT,
     MUS_OP_VOLUME,
     P9SStateStore,
+    PanelClimateBinding,
     PanelDisplayState,
+    PanelKeyBinding,
     RGBW_OP_BRIGHTNESS,
     RGBW_OP_MODE,
     RGBW_OP_RGB,
@@ -89,7 +102,13 @@ from .protocol import (
     build_cmd10_fresh_air,
     build_cmd10_keypad_scene,
     build_cmd10_music,
+    build_cmd10_panel_climate_bind,
     build_cmd10_panel_color,
+    build_cmd10_panel_key_bind,
+    build_cmd10_panel_key_learn_cancel,
+    build_cmd10_panel_key_learn_start,
+    build_cmd10_panel_key_led,
+    build_cmd10_panel_key_unbind,
     build_cmd10_panel_night_mode,
     build_cmd10_panel_show_item,
     build_cmd10_query,
@@ -106,10 +125,11 @@ from .protocol import (
 _LOGGER = logging.getLogger(__name__)
 
 StateCallback = Callable[[], None]
+EventCallback = Callable[[dict], None]
 HostChangedCallback = Callable[[str], None]
 RediscoverFn = Callable[[str, str | None, int], Awaitable[DiscoveredGateway | None]]
 
-__all__ = ["P9SClient", "StateCallback", "HostChangedCallback", "async_probe_p9s"]
+__all__ = ["P9SClient", "StateCallback", "EventCallback", "HostChangedCallback", "async_probe_p9s"]
 
 
 class _WrongGatewayError(ConnectionError):
@@ -159,6 +179,7 @@ class P9SClient:
         self.state = P9SStateStore()
         self.ip_migration_count = 0
         self._callbacks: set[StateCallback] = set()
+        self._event_callbacks: set[EventCallback] = set()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._ready_event = asyncio.Event()
@@ -192,12 +213,28 @@ class P9SClient:
 
         return _unsub
 
+    def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:
+        """Register a structured frame-event callback; returns unsubscribe callable."""
+        self._event_callbacks.add(cb)
+
+        def _unsub() -> None:
+            self._event_callbacks.discard(cb)
+
+        return _unsub
+
     def _notify(self) -> None:
         for cb in tuple(self._callbacks):
             try:
                 cb()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Error in ThinkHome P9S state listener")
+
+    def _emit_event(self, ev: dict) -> None:
+        for cb in tuple(self._event_callbacks):
+            try:
+                cb(ev)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Error in ThinkHome P9S event listener")
 
     def _next_seq(self) -> int:
         val = self._seq & 0xFF
@@ -826,6 +863,257 @@ class P9SClient:
                 if not self._pending_cmd_acks[ack_key]:
                     del self._pending_cmd_acks[ack_key]
 
+    async def _ensure_host_tid_bound(self) -> str:
+        """Resolve and CMD 0x0A-bind P9S slot-0 host_tid (required by fam=0x61 gateway-level ops)."""
+        await self._ensure_host_slot0_bound()
+        host_tid = self.state.host_tid
+        if not host_tid:
+            raise ConnectionError("P9S slot-0 host_tid (hw=0x0038) has not been discovered yet")
+        return host_tid.upper()
+
+    async def async_bind_panel_key(
+        self,
+        panel_tid: str,
+        key_num: int,
+        target_type: int,
+        *,
+        target_tid: str = "",
+        channel: int = 1,
+        global_ch: int | None = None,
+        route: int = 1,
+        curtain_action: int = PANEL_CURTAIN_ACTION_OPEN,
+        scene_id: int = 1,
+        gesture: int = PANEL_GESTURE_SINGLE,
+        label: str = "",
+        wait_ack: bool = True,
+        timeout: float = 3.0,
+    ) -> bool:
+        """Directly bind a K8pro physical button (1..10) + gesture -> P9S flash 0x50000."""
+        panel_up = panel_tid.upper()
+        target_up = target_tid.upper()
+        arg1 = 0
+        arg2 = 0
+        resolved_ch = 0
+        if target_type == PANEL_TARGET_SWITCH:
+            if global_ch is not None:
+                arg1 = int(global_ch)
+            else:
+                if not target_up:
+                    raise ValueError("switch binding requires target_tid or global_ch")
+                gch = self.state.resolve_global_ch(target_up, channel)
+                if gch is None:
+                    raise ValueError(
+                        f"无法从终端 {target_up} (ch={channel}) 换算全局通道号，请确认目标设备已完成发现或直接提供 global_ch"
+                    )
+                arg1 = gch
+                resolved_ch = int(channel)
+            if not (1 <= arg1 <= 254):
+                raise ValueError(f"global_ch must be 1..254, got {arg1}")
+        elif target_type == PANEL_TARGET_CURTAIN:
+            arg1 = int(route)
+            arg2 = int(curtain_action)
+        elif target_type == PANEL_TARGET_HA_EVENT:
+            arg1 = 0
+            arg2 = 0
+        elif target_type == PANEL_TARGET_LOCAL_SCENE:
+            if not (1 <= int(scene_id) <= 64):
+                raise ValueError(f"local scene_id must be 1..64, got {scene_id}")
+            arg1 = int(scene_id)
+        else:
+            # Dimmer (0x40) / CCT (0x50): caller supplies global index in global_ch or channel + arg2 in route
+            arg1 = int(global_ch) if global_ch is not None else int(channel)
+            arg2 = int(route)
+
+        frame = build_cmd10_panel_key_bind(
+            self._next_seq(), panel_up, target_type, arg1, arg2, key_num, gesture
+        )
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        self.state.panel_key_bindings[(panel_up, int(key_num), int(gesture))] = PanelKeyBinding(
+            panel_tid=panel_up,
+            key_num=int(key_num),
+            gesture=int(gesture),
+            target_type=int(target_type),
+            target_arg1=arg1,
+            target_arg2=arg2,
+            target_tid=target_up,
+            target_channel=resolved_ch if target_type == PANEL_TARGET_SWITCH else int(route),
+            label=label,
+            updated_at=now_iso,
+        )
+        self._notify()
+        expected_val = (int(target_type) << 16) | (arg1 << 8) | int(gesture)
+        return await self._send_cmd10_with_ack(
+            panel_up,
+            frame,
+            ack_key=("panel_key_bind", panel_up, int(key_num), PANEL_BIND_OP_BIND),
+            expected_val=expected_val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_unbind_panel_key(
+        self,
+        panel_tid: str,
+        key_num: int,
+        *,
+        gesture: int = PANEL_GESTURE_SINGLE,
+        wait_ack: bool = True,
+        timeout: float = 3.0,
+    ) -> bool:
+        """Clear a K8pro physical button (1..10) + gesture binding from P9S flash 0x50000."""
+        panel_up = panel_tid.upper()
+        frame = build_cmd10_panel_key_unbind(self._next_seq(), panel_up, key_num, gesture)
+        self.state.panel_key_bindings.pop((panel_up, int(key_num), int(gesture)), None)
+        self._notify()
+        return await self._send_cmd10_with_ack(
+            panel_up,
+            frame,
+            ack_key=("panel_key_bind", panel_up, int(key_num), PANEL_BIND_OP_UNBIND),
+            expected_val=int(gesture),
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_start_panel_key_learning(
+        self,
+        target_type: int,
+        *,
+        target_tid: str = "",
+        channel: int = 1,
+        route: int = 1,
+        curtain_action: int = PANEL_CURTAIN_ACTION_OPEN,
+        scene_id: int = 1,
+        label: str = "",
+    ) -> bool:
+        """Put P9S into ~30s interactive button learning mode (press any wall key to bind)."""
+        target_up = target_tid.upper()
+        arg1 = 0
+        arg2 = 0
+        if target_type == PANEL_TARGET_SWITCH:
+            if not target_up:
+                raise ValueError("switch learning mode requires target_tid")
+            wire_tid = target_up
+            arg1 = int(channel)
+            arg2 = 0
+        elif target_type == PANEL_TARGET_CURTAIN:
+            wire_tid = await self._ensure_host_tid_bound()
+            arg1 = int(route)
+            arg2 = int(curtain_action)
+        elif target_type == PANEL_TARGET_HA_EVENT:
+            wire_tid = await self._ensure_host_tid_bound()
+            arg1 = 0
+            arg2 = 0
+        elif target_type == PANEL_TARGET_LOCAL_SCENE:
+            if not (1 <= int(scene_id) <= 64):
+                raise ValueError(f"local scene_id must be 1..64, got {scene_id}")
+            wire_tid = await self._ensure_host_tid_bound()
+            arg1 = int(scene_id)
+            arg2 = 0
+        else:
+            wire_tid = target_up if target_up else await self._ensure_host_tid_bound()
+            arg1 = int(channel)
+            arg2 = int(route)
+
+        frame = build_cmd10_panel_key_learn_start(
+            self._next_seq(), wire_tid, target_type, arg1, arg2
+        )
+        self.state.panel_learning_active = True
+        self.state.panel_learning_target = {
+            "target_type": int(target_type),
+            "target_tid": target_up,
+            "target_channel": int(channel) if target_type == PANEL_TARGET_SWITCH else int(route),
+            "arg1": arg1,
+            "arg2": arg2,
+            "label": label,
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self._notify()
+        return await self._send_cmd10_with_ack(wire_tid, frame, wait_ack=False)
+
+    async def async_cancel_panel_key_learning(
+        self,
+        *,
+        wait_ack: bool = True,
+        timeout: float = 3.0,
+    ) -> bool:
+        """Cancel active P9S button learning mode (target=host_tid slot-0, op=0x04)."""
+        host_tid = await self._ensure_host_tid_bound()
+        frame = build_cmd10_panel_key_learn_cancel(self._next_seq(), host_tid)
+        self.state.panel_learning_active = False
+        self.state.panel_learning_target = None
+        self._notify()
+        return await self._send_cmd10_with_ack(
+            host_tid,
+            frame,
+            ack_key=("panel_key_learn", host_tid, 0, PANEL_BIND_OP_CANCEL_LEARN),
+            expected_val=0,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_panel_key_led(
+        self,
+        panel_tid: str,
+        key_num: int,
+        on: bool,
+        *,
+        wait_ack: bool = True,
+        timeout: float = 3.0,
+    ) -> bool:
+        """Toggle an individual K8pro button LED indicator ON/OFF (fam=0x61 sub=0x03)."""
+        panel_up = panel_tid.upper()
+        frame = build_cmd10_panel_key_led(self._next_seq(), panel_up, key_num, on)
+        self.state.panel_key_leds[(panel_up, int(key_num))] = bool(on)
+        self._notify()
+        return await self._send_cmd10_with_ack(
+            panel_up,
+            frame,
+            ack_key=("panel_key_led", panel_up, int(key_num), PANEL_BIND_SUB_LED),
+            expected_val=1 if on else 0,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_bind_panel_climate(
+        self,
+        panel_tid: str,
+        climate_type: int,
+        target_tid: str,
+        route: int = 1,
+        *,
+        bind: bool = True,
+        wait_ack: bool = True,
+        timeout: float = 3.0,
+    ) -> bool:
+        """Bind/unbind K8pro built-in LCD climate screen (AC=1/Floor=2/FreshAir=3, fam=0x62 op=0xA0)."""
+        panel_up = panel_tid.upper()
+        target_up = target_tid.upper()
+        frame = build_cmd10_panel_climate_bind(
+            self._next_seq(), panel_up, climate_type, target_up, route, bind=bind
+        )
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        if bind:
+            self.state.panel_climate_bindings[(panel_up, int(climate_type))] = PanelClimateBinding(
+                panel_tid=panel_up,
+                climate_type=int(climate_type),
+                bound=True,
+                target_tid=target_up,
+                route=int(route),
+                updated_at=now_iso,
+            )
+        else:
+            self.state.panel_climate_bindings.pop((panel_up, int(climate_type)), None)
+        self._notify()
+        expected_val = (1 if bind else 0) | (int(route) << 8)
+        return await self._send_cmd10_with_ack(
+            panel_up,
+            frame,
+            ack_key=("panel_climate_bind", panel_up, int(climate_type), PANEL_OP_CLIMATE_BIND),
+            expected_val=expected_val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
     def _cancel_pending_acks(self, exc: Exception) -> None:
         for waiters in self._pending_switch_acks.values():
             for _, fut in waiters:
@@ -900,6 +1188,10 @@ class P9SClient:
                 "music",
                 "panel_display",
                 "panel_global",
+                "panel_key_bind",
+                "panel_key_learn",
+                "panel_key_led",
+                "panel_climate_bind",
             ):
                 ack_tid = (
                     (self.state.coord_id or self.expected_coord_id or ev["tid"])
@@ -921,6 +1213,7 @@ class P9SClient:
                         self._pending_cmd_acks[ack_key] = remaining_cmd
                     else:
                         del self._pending_cmd_acks[ack_key]
+            self._emit_event(ev)
         if events:
             self._notify()
         return events

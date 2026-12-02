@@ -1,9 +1,9 @@
-"""Pure-Python 5A-A5 universal wire protocol codec & live state store for ThinkHome P9S (v0.5.0).
+"""Pure-Python 5A-A5 universal wire protocol codec & live state store for ThinkHome P9S (v0.7.0).
 
 Zero Home Assistant dependencies — can be imported and tested standalone.
-Implements the firmware-verified (0x080137E0 / 0x0800F344 / 0x08007378 / 0x08025F50 /
-0x080258D4 / 0x08026D48 / 0x08026B38 / 0x0801B054) and live-verified ThinkHome P9S
-TCP 3030 & UDP 1011 protocols across all 12+ device families plus universal raw passthrough.
+Implements the firmware-verified (0x080137E0 / 0x0800F344 / 0x08007378 / 0x08009CB8 /
+0x0800ADF4 / 0x0801A22C / 0x08025F50 / 0x080258D4 / 0x08026D48 / 0x08026B38 / 0x0801B054)
+and live-verified ThinkHome P9S TCP 3030 & UDP 1011 protocols across all device families.
 """
 from __future__ import annotations
 
@@ -29,19 +29,46 @@ from .const import (
     FAM_KEYPAD_15,
     FAM_METER,
     FAM_MUSIC,
+    FAM_PANEL_BIND,
     FAM_PANEL_SYNC,
     FAM_RGBW,
     FAM_SECURITY,
     FAM_SWITCH,
+    HW_TYPE_BREAKER_A,
+    HW_TYPE_BREAKER_C,
+    HW_TYPE_DIMMER_4CH,
+    HW_TYPE_DIMMER_8CH,
+    HW_TYPE_P8C,
+    HW_TYPE_P9C,
+    HW_TYPE_P9C_3P,
     HW_TYPE_P9S,
+    HW_TYPE_RELAY_8CH_A,
+    HW_TYPE_RGBW_2CH,
+    HW_TYPE_SWITCH_3CH,
+    PANEL_BIND_OP_BIND,
+    PANEL_BIND_OP_CANCEL_LEARN,
+    PANEL_BIND_OP_PRESS5,
+    PANEL_BIND_OP_UNBIND,
+    PANEL_BIND_SUB_KEY,
+    PANEL_BIND_SUB_LED,
+    PANEL_CLIMATE_TYPE_MAP,
+    PANEL_GESTURE_MAP,
+    PANEL_GESTURE_RELEASE,
+    PANEL_GESTURE_SINGLE,
     PANEL_ITEM_POWER,
     PANEL_ITEM_TEMP,
     PANEL_ITEM_TIME,
     PANEL_NIGHT_MODE_MAP,
     PANEL_OP_BG_COLOR,
+    PANEL_OP_CLIMATE_BIND,
     PANEL_OP_IND_COLOR,
     PANEL_OP_NIGHT_MODE,
     PANEL_OP_SHOW_ITEM,
+    PANEL_TARGET_CURTAIN,
+    PANEL_TARGET_HA_EVENT,
+    PANEL_TARGET_LOCAL_SCENE,
+    PANEL_TARGET_SWITCH,
+    PANEL_TARGET_TYPE_MAP,
 )
 
 H5 = b"\x5a\xa5"
@@ -320,6 +347,235 @@ def build_cmd10_panel_color(
         r7, g7, b7 = panel_rgb_8to7(r, g, b)
     payload = bytes((0x00, r7, g7, b7)) + b"\x00" * 8
     return build_cmd10_panel_cfg(seq, coord_id_hex, wire_op, payload)
+
+
+def build_cmd10_panel_climate_bind(
+    seq: int,
+    k8_tid_hex: str,
+    climate_type: int,
+    target_tid_hex: str,
+    route: int,
+    *,
+    bind: bool = True,
+) -> bytes:
+    """CMD 0x10 sel=0x0F fam=0x62 op=0xA0 (31-byte DATA, LEN=0x20): Bind/unbind K8pro HVAC screen.
+
+    Firmware-verified (FUN_0800adf4 L9330-9418):
+      payload12 = [0x01=bind|0x02=unbind, climate_type(1=AC/2=Floor/3=FreshAir), target_tid[8], route, 0x00]
+    """
+    if climate_type not in PANEL_CLIMATE_TYPE_MAP:
+        raise ValueError(f"unsupported climate_type: {climate_type} (expected 1=AC, 2=Floor, 3=FreshAir)")
+    if not (1 <= int(route) <= 64):
+        raise ValueError(f"climate route must be 1..64, got {route}")
+    target_tid = _parse_tid(target_tid_hex)
+    payload = bytes((0x01 if bind else 0x02, climate_type)) + target_tid + bytes((int(route) & 0xFF, 0x00))
+    return build_cmd10_panel_cfg(seq, k8_tid_hex, PANEL_OP_CLIMATE_BIND, payload)
+
+
+def terminal_to_global_ch(hw_type: int | None, physical_num: int | None, channel: int = 1) -> int | None:
+    """Convert (hw_type, physical_num, local_channel) -> P9S 1-byte switch global_ch (0x09..0xFE).
+
+    Exact firmware formulas verified across BOTH FUN_08009cb8 (L8083-8173) AND FUN_0801a60c (L27855-27922):
+      - P8C (0x000B / 0x0005, phy=1..4, ch=1..8):          slot=phy (1..4)      -> slot*8 + ch (0x09..0x28)
+      - Dimmer 4ch (0x0009, phy=1..4, ch=1..4):            slot=0x14+phy        -> slot*4 + ch - 2 (0x53..0x62)
+      - P9C 1P breaker (0x001A / 0x000A, phy=1..32, ch=1): slot=0x1E+phy        -> slot + 0x44 (0x63..0x82)
+      - P9C 3P breaker (0x001B / 0x000C, phy=1..4, ch=1):  slot=0x3E+phy        -> slot + 0x44 (0x83..0x86)
+      - RGBW 2ch (0x000D, phy=1..4, ch=1..4):              slot=0x42+phy        -> slot*4 + ch - 0x86 (0x87..0x96)
+      - Dimmer 8ch (0x000E, phy=1..4, ch=1..8):            slot=0x46+phy        -> slot*8 + ch - 0x1A2 (0x97..0xB6)
+      - Switch 3ch (0x0007, phy=1..24, ch=1..3):           slot=0x61+phy        -> slot*3 + ch - 0x70 (0xB7..0xFE)
+    """
+    if hw_type is None or physical_num is None:
+        return None
+    phy = int(physical_num)
+    ch = int(channel)
+    if hw_type in (HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A):
+        if 1 <= phy <= 4 and 1 <= ch <= 8:
+            return phy * 8 + ch
+        return None
+    if hw_type == HW_TYPE_DIMMER_4CH:
+        if 1 <= phy <= 4 and 1 <= ch <= 4:
+            return (0x14 + phy) * 4 + ch - 2
+        return None
+    if hw_type in (HW_TYPE_P9C, HW_TYPE_BREAKER_A):
+        if 1 <= phy <= 32 and ch == 1:
+            return (0x1E + phy) + 0x44
+        return None
+    if hw_type in (HW_TYPE_P9C_3P, HW_TYPE_BREAKER_C):
+        if 1 <= phy <= 4 and ch == 1:
+            return (0x3E + phy) + 0x44
+        return None
+    if hw_type == HW_TYPE_RGBW_2CH:
+        if 1 <= phy <= 4 and 1 <= ch <= 4:
+            return (0x42 + phy) * 4 + ch - 0x86
+        return None
+    if hw_type == HW_TYPE_DIMMER_8CH:
+        if 1 <= phy <= 4 and 1 <= ch <= 8:
+            return (0x46 + phy) * 8 + ch - 0x1A2
+        return None
+    if hw_type == HW_TYPE_SWITCH_3CH:
+        if 1 <= phy <= 24 and 1 <= ch <= 3:
+            return (0x61 + phy) * 3 + ch - 0x70
+        return None
+    return None
+
+
+def _validate_panel_gesture(gesture: int) -> int:
+    g = int(gesture)
+    if g not in (1, 2, 3, 4, PANEL_GESTURE_RELEASE):
+        raise ValueError(f"panel gesture must be 1..4 or 0xF0, got {gesture}")
+    return g
+
+
+def build_cmd10_panel_key_cmd(
+    seq: int,
+    target_tid_hex: str,
+    op: int,
+    target_type: int,
+    arg1: int,
+    arg2: int,
+    key_num: int,
+    gesture: int,
+) -> bytes:
+    """CMD 0x10 sel=0x0F fam=0x61 sub=0x00 (23-byte DATA, LEN=0x18): Panel key binding write.
+
+    Firmware-verified (frame_5a_parser L20194 + cmd10_e1_handler L12619 + FUN_08009cb8 L7784-8293):
+      DATA = 00 + tid[8] + 00 00 00 00 + 0F 61 00 00 + op + target_type + arg1 + arg2 + key_num + gesture
+    """
+    tid = _parse_tid(target_tid_hex)
+    data = (
+        b"\x00"
+        + tid
+        + b"\x00\x00\x00\x00\x0f\x61\x00\x00"
+        + bytes(
+            (
+                op & 0xFF,
+                target_type & 0xFF,
+                arg1 & 0xFF,
+                arg2 & 0xFF,
+                key_num & 0xFF,
+                gesture & 0xFF,
+            )
+        )
+    )
+    return build_5a(seq, 0x10, data)
+
+
+def build_cmd10_panel_key_bind(
+    seq: int,
+    k8_tid_hex: str,
+    target_type: int,
+    target_arg1: int,
+    target_arg2: int,
+    key_num: int,
+    gesture: int = PANEL_GESTURE_SINGLE,
+) -> bytes:
+    """Direct bind K8pro physical key (1..10) + gesture (1..4/0xF0) -> P9S flash 0x50000."""
+    if not (1 <= int(key_num) <= 10):
+        raise ValueError(f"K8pro key_num must be 1..10, got {key_num}")
+    if target_type not in PANEL_TARGET_TYPE_MAP:
+        raise ValueError(f"unsupported panel target_type: 0x{int(target_type):02X}")
+    g = _validate_panel_gesture(gesture)
+    return build_cmd10_panel_key_cmd(
+        seq,
+        k8_tid_hex,
+        PANEL_BIND_OP_BIND,
+        target_type,
+        target_arg1,
+        target_arg2,
+        int(key_num),
+        g,
+    )
+
+
+def build_cmd10_panel_key_unbind(
+    seq: int,
+    k8_tid_hex: str,
+    key_num: int,
+    gesture: int = PANEL_GESTURE_SINGLE,
+) -> bytes:
+    """Unbind/clear K8pro physical key (1..10) + gesture from P9S flash 0x50000 (writes 0x00000000).
+
+    Note: target_type=0x30 guarantees FUN_08009cb8 reaches LAB_0800a0c4 -> L8274 (iVar19=0) -> flash write.
+    """
+    if not (1 <= int(key_num) <= 10):
+        raise ValueError(f"K8pro key_num must be 1..10, got {key_num}")
+    g = _validate_panel_gesture(gesture)
+    return build_cmd10_panel_key_cmd(
+        seq,
+        k8_tid_hex,
+        PANEL_BIND_OP_UNBIND,
+        PANEL_TARGET_HA_EVENT,
+        0x00,
+        0x00,
+        int(key_num),
+        g,
+    )
+
+
+def build_cmd10_panel_key_learn_start(
+    seq: int,
+    target_tid_hex: str,
+    target_type: int,
+    target_arg1: int = 0,
+    target_arg2: int = 0,
+) -> bytes:
+    """Start P9S ~30s interactive button learning mode (key_num=0, op=0x01).
+
+    For target_type=0x10 (switch/light): pass target device TID + local channel in target_arg1.
+    For target_type=0x20 (curtain), 0x30 (HA event), 0x60 (local scene): pass P9S slot-0 host_tid!
+    """
+    if target_type not in PANEL_TARGET_TYPE_MAP:
+        raise ValueError(f"unsupported panel target_type: 0x{int(target_type):02X}")
+    return build_cmd10_panel_key_cmd(
+        seq,
+        target_tid_hex,
+        PANEL_BIND_OP_BIND,
+        target_type,
+        target_arg1,
+        target_arg2,
+        0x00,
+        0x00,
+    )
+
+
+def build_cmd10_panel_key_learn_cancel(
+    seq: int,
+    host_tid_hex: str,
+) -> bytes:
+    """Cancel active P9S button learning mode (target=host_tid slot-0, op=0x04, target_type=0x30)."""
+    return build_cmd10_panel_key_cmd(
+        seq,
+        host_tid_hex,
+        PANEL_BIND_OP_CANCEL_LEARN,
+        PANEL_TARGET_HA_EVENT,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    )
+
+
+def build_cmd10_panel_key_led(
+    seq: int,
+    k8_tid_hex: str,
+    key_num: int,
+    on: bool,
+) -> bytes:
+    """CMD 0x10 sel=0x0F fam=0x61 sub=0x03 (26-byte DATA, LEN=0x1B): Toggle K8pro button LED indicator.
+
+    Firmware-verified (frame_5a_parser L20196 + high_level_action_dispatch L27594-27615):
+      DATA = 00 + k8_tid[8] + 00 00 00 00 + 0F 61 00 03 + key_num + 01 + 00*6 + (01|00)
+    """
+    if not (1 <= int(key_num) <= 10):
+        raise ValueError(f"K8pro key_num must be 1..10, got {key_num}")
+    tid = _parse_tid(k8_tid_hex)
+    data = (
+        b"\x00"
+        + tid
+        + b"\x00\x00\x00\x00\x0f\x61\x00\x03"
+        + bytes((int(key_num) & 0xFF, 0x01, 0, 0, 0, 0, 0, 0, 0x01 if on else 0x00))
+    )
+    return build_5a(seq, 0x10, data)
 
 
 def build_cmd10_raw(
@@ -766,6 +1022,87 @@ class PanelGlobalConfig:
 
 
 @dataclass
+class PanelKeyBinding:
+    """Recorded K8pro/wall-panel physical button binding (family 0x61 sub=0x00)."""
+
+    panel_tid: str
+    key_num: int
+    gesture: int
+    target_type: int
+    target_arg1: int = 0
+    target_arg2: int = 0
+    target_tid: str = ""
+    target_channel: int = 0
+    label: str = ""
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "panel_tid": self.panel_tid,
+            "key_num": self.key_num,
+            "gesture": self.gesture,
+            "gesture_name": PANEL_GESTURE_MAP.get(self.gesture, f"0x{self.gesture:02X}"),
+            "target_type": self.target_type,
+            "target_type_name": PANEL_TARGET_TYPE_MAP.get(self.target_type, f"0x{self.target_type:02X}"),
+            "target_arg1": self.target_arg1,
+            "target_arg2": self.target_arg2,
+            "target_tid": self.target_tid,
+            "target_channel": self.target_channel,
+            "label": self.label,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PanelKeyBinding:
+        return cls(
+            panel_tid=str(raw["panel_tid"]).upper(),
+            key_num=int(raw["key_num"]),
+            gesture=int(raw.get("gesture", PANEL_GESTURE_SINGLE)),
+            target_type=int(raw["target_type"]),
+            target_arg1=int(raw.get("target_arg1", 0)),
+            target_arg2=int(raw.get("target_arg2", 0)),
+            target_tid=str(raw.get("target_tid", "")).upper(),
+            target_channel=int(raw.get("target_channel", 0)),
+            label=str(raw.get("label", "")),
+            updated_at=str(raw.get("updated_at", "")),
+        )
+
+
+@dataclass
+class PanelClimateBinding:
+    """Recorded K8pro built-in HVAC screen binding (family 0x62 op=0xA0)."""
+
+    panel_tid: str
+    climate_type: int  # 1=AC, 2=Floor, 3=FreshAir
+    bound: bool
+    target_tid: str
+    route: int
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "panel_tid": self.panel_tid,
+            "climate_type": self.climate_type,
+            "climate_type_name": PANEL_CLIMATE_TYPE_MAP.get(self.climate_type, str(self.climate_type)),
+            "bound": self.bound,
+            "target_tid": self.target_tid,
+            "route": self.route,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PanelClimateBinding:
+        return cls(
+            panel_tid=str(raw["panel_tid"]).upper(),
+            climate_type=int(raw["climate_type"]),
+            bound=bool(raw.get("bound", True)),
+            target_tid=str(raw.get("target_tid", "")).upper(),
+            route=int(raw.get("route", 1)),
+            updated_at=str(raw.get("updated_at", "")),
+        )
+
+
+@dataclass
 class RawDeviceState:
     family: int
     route: int
@@ -797,6 +1134,12 @@ class P9SStateStore:
     env_sensors: dict[str, EnvSensorState] = field(default_factory=dict)
     panel_displays: dict[str, PanelDisplayState] = field(default_factory=dict)
     panel_global: PanelGlobalConfig = field(default_factory=PanelGlobalConfig)
+    panel_key_bindings: dict[tuple[str, int, int], PanelKeyBinding] = field(default_factory=dict)
+    panel_climate_bindings: dict[tuple[str, int], PanelClimateBinding] = field(default_factory=dict)
+    panel_key_leds: dict[tuple[str, int], bool] = field(default_factory=dict)
+    panel_learning_active: bool = False
+    panel_learning_target: dict[str, Any] | None = None
+    last_panel_button_event: dict[str, Any] | None = None
     ac_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     floor_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     fresh_airs: dict[tuple[str, int], FreshAirState] = field(default_factory=dict)
@@ -813,6 +1156,53 @@ class P9SStateStore:
             term = DiscoveredTerminal(tid=tid_up)
             self.discovered_terminals[tid_up] = term
         return term
+
+    def resolve_global_ch(self, target_tid: str, channel: int = 1) -> int | None:
+        """Resolve a discovered terminal TID + local channel to P9S 1-byte global_ch."""
+        term = self.discovered_terminals.get(target_tid.upper())
+        if term is None:
+            return None
+        return terminal_to_global_ch(term.hw_type, term.physical_num, channel)
+
+    def resolve_target_from_global_ch(self, global_ch: int) -> tuple[str, int] | None:
+        """Reverse-resolve a P9S 1-byte global_ch back to (tid, local_channel) among discovered terminals."""
+        gch = int(global_ch)
+        for tid, term in self.discovered_terminals.items():
+            if term.hw_type is None or term.physical_num is None:
+                continue
+            max_ch = 8 if term.hw_type in (HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A, HW_TYPE_DIMMER_8CH) else 4
+            for ch in range(1, max_ch + 1):
+                if terminal_to_global_ch(term.hw_type, term.physical_num, ch) == gch:
+                    return (tid, ch)
+        return None
+
+    def export_panel_bindings(self) -> dict[str, Any]:
+        """Serialize persisted K8pro key & climate bindings for HA storage."""
+        return {
+            "key_bindings": [b.to_dict() for b in self.panel_key_bindings.values()],
+            "climate_bindings": [b.to_dict() for b in self.panel_climate_bindings.values()],
+        }
+
+    def load_panel_bindings(self, data: dict[str, Any] | None) -> None:
+        """Restore persisted K8pro key & climate bindings from HA storage."""
+        if not isinstance(data, dict):
+            return
+        for item in data.get("key_bindings", ()):
+            if not isinstance(item, dict):
+                continue
+            try:
+                b = PanelKeyBinding.from_dict(item)
+                self.panel_key_bindings[(b.panel_tid, b.key_num, b.gesture)] = b
+            except (KeyError, TypeError, ValueError):
+                continue
+        for item in data.get("climate_bindings", ()):
+            if not isinstance(item, dict):
+                continue
+            try:
+                cb = PanelClimateBinding.from_dict(item)
+                self.panel_climate_bindings[(cb.panel_tid, cb.climate_type)] = cb
+            except (KeyError, TypeError, ValueError):
+                continue
 
     def apply_frame(self, frame: Frame5A) -> list[dict[str, Any]]:
         """Update store from a Frame5A and return structured change events."""
@@ -887,6 +1277,122 @@ class P9SStateStore:
         body = d[13:]
         term = self._ensure_discovered(tid)
         term.families_seen.add(family)
+
+        # 0. K8pro / wall-panel button binding ACK & LED ACK: sub_cmd=0x1F, family=0x61
+        # Must run BEFORE the body[:2] == 00 00 guard because body[1] carries sub (0=key, 1/2=RF, 3=LED)!
+        if sub_cmd == 0x1F and family == FAM_PANEL_BIND and len(body) >= 3 and body[0] == 0x00:
+            sub = body[1]
+            if sub == PANEL_BIND_SUB_KEY and len(body) >= 8:
+                op = body[2]
+                target_type = body[3]
+                arg1 = body[4]
+                arg2 = body[5]
+                key_num = body[6]
+                gesture = body[7]
+                now_iso = datetime.now().isoformat(timespec="seconds")
+                if op == PANEL_BIND_OP_BIND and 1 <= key_num <= 10:
+                    prev_learn = self.panel_learning_target if self.panel_learning_active else None
+                    self.panel_learning_active = False
+                    self.panel_learning_target = None
+                    existing = self.panel_key_bindings.get((tid, key_num, gesture))
+                    target_tid = ""
+                    target_ch = 0
+                    label = existing.label if existing else ""
+                    if prev_learn:
+                        target_tid = str(prev_learn.get("target_tid", "")).upper()
+                        target_ch = int(prev_learn.get("target_channel", 0))
+                        label = str(prev_learn.get("label", label))
+                    elif existing and existing.target_type == target_type and existing.target_arg1 == arg1:
+                        target_tid = existing.target_tid
+                        target_ch = existing.target_channel
+                    if target_type == PANEL_TARGET_SWITCH and not target_tid:
+                        resolved = self.resolve_target_from_global_ch(arg1)
+                        if resolved is not None:
+                            target_tid, target_ch = resolved
+                    self.panel_key_bindings[(tid, key_num, gesture)] = PanelKeyBinding(
+                        panel_tid=tid,
+                        key_num=key_num,
+                        gesture=gesture,
+                        target_type=target_type,
+                        target_arg1=arg1,
+                        target_arg2=arg2,
+                        target_tid=target_tid,
+                        target_channel=target_ch,
+                        label=label,
+                        updated_at=now_iso,
+                    )
+                    events.append(
+                        {
+                            "type": "panel_key_bind",
+                            "tid": tid,
+                            "route": key_num,
+                            "op": op,
+                            "key_num": key_num,
+                            "gesture": gesture,
+                            "target_type": target_type,
+                            "target_arg1": arg1,
+                            "target_arg2": arg2,
+                            "val": (target_type << 16) | (arg1 << 8) | gesture,
+                            "learned": prev_learn is not None,
+                        }
+                    )
+                elif op == PANEL_BIND_OP_UNBIND and 1 <= key_num <= 10:
+                    self.panel_key_bindings.pop((tid, key_num, gesture), None)
+                    events.append(
+                        {
+                            "type": "panel_key_bind",
+                            "tid": tid,
+                            "route": key_num,
+                            "op": op,
+                            "key_num": key_num,
+                            "gesture": gesture,
+                            "val": gesture,
+                        }
+                    )
+                elif op == PANEL_BIND_OP_CANCEL_LEARN:
+                    self.panel_learning_active = False
+                    self.panel_learning_target = None
+                    events.append(
+                        {
+                            "type": "panel_key_learn",
+                            "tid": tid,
+                            "route": 0,
+                            "op": op,
+                            "active": False,
+                            "val": 0,
+                        }
+                    )
+                elif op == PANEL_BIND_OP_PRESS5 and 1 <= key_num <= 10:
+                    ev_info = {
+                        "tid": tid,
+                        "key_num": key_num,
+                        "gesture": gesture,
+                        "gesture_name": PANEL_GESTURE_MAP.get(gesture, f"0x{gesture:02X}"),
+                        "timestamp": now_iso,
+                    }
+                    self.last_panel_button_event = ev_info
+                    events.append({"type": "panel_button_press", **ev_info})
+                return events
+            if sub == PANEL_BIND_SUB_LED and len(body) >= 11:
+                key_num = body[2]
+                on = body[10] != 0
+                if 1 <= key_num <= 10:
+                    self.panel_key_leds[(tid, key_num)] = on
+                    events.append(
+                        {
+                            "type": "panel_key_led",
+                            "tid": tid,
+                            "route": key_num,
+                            "op": PANEL_BIND_SUB_LED,
+                            "key_num": key_num,
+                            "on": on,
+                            "val": 1 if on else 0,
+                        }
+                    )
+                return events
+            # Ignore other sub=1/2/global-cfg 0x1F 0x61 echoes without polluting raw_devices
+            return events
+
         if len(body) < 3 or body[:2] != b"\x00\x00":
             return events
 
@@ -1217,9 +1723,57 @@ class P9SStateStore:
             events.append({"type": "security", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
             return events
 
-        # 11b. K8pro panel display & lighting configuration echo: sub_cmd=0x1F, family=0x62
+        # 11b. Virtual HA button press from K8pro / panel bound to 0x30: sub_cmd=0x81, family=0x61
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_PANEL_BIND and len(attr) >= 4:
+            key_num = route
+            gesture = attr[3]
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            ev_info = {
+                "tid": tid,
+                "key_num": key_num,
+                "gesture": gesture,
+                "gesture_name": PANEL_GESTURE_MAP.get(gesture, f"0x{gesture:02X}"),
+                "timestamp": now_iso,
+            }
+            self.last_panel_button_event = ev_info
+            events.append({"type": "panel_button_press", **ev_info})
+            return events
+
+        # 11c. K8pro panel display, climate-binding & lighting echo: sub_cmd=0x1F, family=0x62
         if sub_cmd == 0x1F and family == FAM_PANEL_SYNC and len(attr) >= 5:
             op = attr[0]
+            if op == PANEL_OP_CLIMATE_BIND and len(attr) >= 12:
+                bound = attr[1] != 0x02
+                climate_type = attr[2]
+                target_tid = attr[3:11].hex().upper()
+                zone_route = attr[11]
+                if climate_type in PANEL_CLIMATE_TYPE_MAP:
+                    cb = PanelClimateBinding(
+                        panel_tid=tid,
+                        climate_type=climate_type,
+                        bound=bound,
+                        target_tid=target_tid,
+                        route=zone_route,
+                        updated_at=datetime.now().isoformat(timespec="seconds"),
+                    )
+                    if bound:
+                        self.panel_climate_bindings[(tid, climate_type)] = cb
+                    else:
+                        self.panel_climate_bindings.pop((tid, climate_type), None)
+                    events.append(
+                        {
+                            "type": "panel_climate_bind",
+                            "tid": tid,
+                            "route": climate_type,
+                            "op": op,
+                            "climate_type": climate_type,
+                            "bound": bound,
+                            "target_tid": target_tid,
+                            "zone_route": zone_route,
+                            "val": (1 if bound else 0) | (zone_route << 8),
+                        }
+                    )
+                return events
             if op == PANEL_OP_SHOW_ITEM:
                 enabled = attr[1] != 0x02
                 item = attr[2]
