@@ -2,7 +2,7 @@
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/)
 [![IoT Class: Local Push](https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg)](https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push)
-[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](custom_components/thinkhome_p9s/manifest.json)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](custom_components/thinkhome_p9s/manifest.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **拯救已倒闭的智轩（ThinkHome）智能家居！**
@@ -37,7 +37,7 @@
 
 ---
 
-## 目前已支持的设备（v0.5.0 全品类固件级支持）
+## 目前已支持的设备（v0.6.0 全品类 + K8pro 时间与显示规则支持）
 
 只要接在 ThinkHome P9S 网关下面，以下设备装上即可自动识别并控制（完全向后兼容 `v0.4.3` 所有实体与 HomeKit 映射）：
 
@@ -47,7 +47,7 @@
 | **调光 / 双色温 / DALI** | DIMMER / CCT / DALI (`0x12`) | 亮度 `0–100%` + 色温 `2700–6500K` 无极调节（`light`） |
 | **RGBW 彩光灯带** | RGBW-2CH (`0x19` / `0x000D`) | RGB 彩光、亮度、双字节色温调节（`light`） |
 | **智能断路器 / 空开** | P9C (`0x11` + `0x39`) | 远程通断电 + 电压/电流/功率/电量/功率因数/频率/温度 |
-| **墙面环境面板** | K8pro / 空气盒子 (`0x32`) | 温度（含负温）、湿度、光照度 + 按需自动生成 PM2.5 / CO₂ / VOC / 甲醛 / PM10 |
+| **墙面环境面板** | K8pro / 空气盒子 (`0x32` + `0x62`) | 温度（含负温）、湿度、光照度、PM2.5/CO₂/VOC/甲醛/PM10；**自动 + 手动同步面板时间**（`CMD 0x08 sub 3`）；屏幕显示时间/温度/电量开关（`op=0xA1`）、全屋夜间显示规则（`op=0xA3`）、背光与指示灯 RGB 配色（`op=0xA4`/`0xA5`，标记为 `EntityCategory.CONFIG`，不污染 HomeKit） |
 | **中央空调 / VRF** | P9X-KT (`0x15`) | 开关机、制冷/制热/除湿/送风/自动、风速、摆风风向、调温（自动过滤空槽） |
 | **中央地暖** | P9X-DN (`0x16`) | 开关机（自动处理线缆反相）、`0.5°C` 步进调温、室温与水阀状态回显 |
 | **中央新风 / 全热交换** | P9X-XF (`0x17`) | 开关、4 档风速、6 种模式（自动/换气/全热/旁通/睡眠/除湿）+ 内置 PM2.5/CO₂（`fan`） |
@@ -55,7 +55,7 @@
 | **电动窗帘 / 百叶帘** | P9X-CL (`0x21` / `0x22`) | 开、关、暂停、开合度 `0–100%` + 百叶角度调节（`cover`） |
 | **安防传感器 / 布撤防** | SECURITY (`0x31`) | 触发报警/电量（`binary_sensor`）+ `sel=0x0F` 布撤防服务 |
 | **智能门锁 (F1)** | 门锁 (`0x91`, `sel=0x0F`) | 门锁开关控制（`lock`） |
-| **面板场景 & 原始透传** | `0x41`/`0x51` + 任意未知族 | HA 服务：`send_raw_command` / `trigger_keypad_scene` / `set_security_arm` / `query_device` |
+| **面板场景 & 原始透传** | `0x41`/`0x51` + 任意未知族 | HA 服务：`sync_time` / `set_panel_display` / `set_panel_light` / `send_raw_command` / `trigger_keypad_scene` / `set_security_arm` / `query_device` |
 | **主网关诊断** | P9S | 网关在线状态、当前 IP、已发现设备数等诊断信息 |
 
 *(已在 Home Assistant `2026.11.2` + Apple HomeKit Bridge 实机验证通过，重启 HA 后实体和 HomeKit 房间归属均能正常保持。)*
@@ -119,9 +119,9 @@
 - **局域网与子设备发现流程**：
   - 网关发现：并发结合 `UDP 1011` 被动信标监听 + 多轮 `TCP 3030`（`CMD 0x02 → CMD 0x03`）握手，兼容 USR-WIFI232 约 15–30 秒空闲重启窗口。
   - 零沙盒全屋子设备发现：每次建连时下发 `CMD 0xFE 0x11` 开启发现标志 + `CMD 0x05(0x01)` 触发 RS-485 总线巡检，收到 `CMD 0x09` 后立即 `CMD 0x0A` 绑定并读取 `CMD 0x07 sub5`（硬件型号/固件版本/物理号），窗口结束后自动 `CMD 0xFE 0x10` 关闭发现标志。
-  - 心跳保活：响应每 ~20 秒的 `CMD 0x04` 心跳（回发 `CMD 0x16 0xE9`），不发送会打断轮询的 `CMD 0x08`。
+  - 心跳保活与自动校时：响应每 ~20 秒的 `CMD 0x04` 心跳（回发 `CMD 0x16 0xE9`）；在发现窗口结束后通过 `CMD 0x08 sub 3` 同步 P9S 系统时间并广播至 RS-485 面板，同时响应 P9S 主动下发的 `CMD 0x07 sub 3` 校时请求（不发送会打断轮询的 `CMD 0x08 sub 0`）。
   - DHCP IP 自愈：建连失败或目标 IP 返回的 8 字节 `coord_id` 不匹配时，自动在 `/24` 网段按 `coord_id` 重新定位新 IP 并更新 `ConfigEntry`。
-  - 协议能力降级：遇到未收录的新硬件型号时，仍可按 `CMD 0x90` 协议簇（`0x11` 开关 / `0x32` 环境 / `0x39` 电参 / `0x15` 空调 / `0x16` 地暖 / `0x21` 窗帘）自动适配。
+  - 协议能力降级：遇到未收录的新硬件型号时，仍可按 `CMD 0x90` 协议簇（`0x11` 开关 / `0x12` 调光 / `0x15` 空调 / `0x16` 地暖 / `0x17` 新风 / `0x18` 背景音乐 / `0x19` RGBW / `0x21`/`0x22` 窗帘 / `0x31` 安防 / `0x32` 环境 / `0x39` 电参 / `0x62` K8pro 面板规则 / `0x91` 门锁）自动适配。
 - **本地离线测试（无需安装 Home Assistant）**：
   ```bash
   python3 -m unittest discover -s tests -v

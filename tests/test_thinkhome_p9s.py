@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.5.0).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.6.0).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -114,9 +114,14 @@ def _install_ha_stubs() -> None:
     ha_ent = mkmod("homeassistant.helpers.entity")
 
     class EntityCategory(str, Enum):
+        CONFIG = "config"
         DIAGNOSTIC = "diagnostic"
 
     class Entity:
+        @property
+        def entity_category(self):
+            return getattr(self, "_attr_entity_category", None)
+
         async def async_added_to_hass(self) -> None:
             pass
 
@@ -292,6 +297,20 @@ def _install_ha_stubs() -> None:
         pass
 
     ha_lock.LockEntity = LockEntity
+
+    ha_btn = mkmod("homeassistant.components.button")
+
+    class ButtonEntity(Entity):
+        pass
+
+    ha_btn.ButtonEntity = ButtonEntity
+
+    ha_sel = mkmod("homeassistant.components.select")
+
+    class SelectEntity(Entity):
+        pass
+
+    ha_sel.SelectEntity = SelectEntity
 
     if "voluptuous" not in sys.modules:
         vol = mkmod("voluptuous")
@@ -784,8 +803,13 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.mock.present), 8)
             self.assertTrue(self.mock.discovery_closed_cleanly)
 
-            self.assertEqual(len(lights_added), 8)
-            self.assertEqual(len(switches_added), 2)
+            self.assertEqual(len(lights_added), 10)  # 8 P8C relay lights + 2 K8pro panel RGB config lights
+            self.assertEqual(len([e for e in lights_added if isinstance(e, light_mod.ThinkHomeLight)]), 8)
+            self.assertEqual(len([e for e in lights_added if isinstance(e, light_mod.ThinkHomePanelColorLight)]), 2)
+            self.assertEqual(len(switches_added), 5)  # 2 P9C switches + 3 K8pro display config switches
+            self.assertEqual(len([e for e in switches_added if isinstance(e, switch_mod.ThinkHomeRelaySwitch)]), 2)
+            self.assertEqual(len([e for e in switches_added if isinstance(e, switch_mod.ThinkHomePanelDisplaySwitch)]), 3)
+            self.assertGreaterEqual(client.state.time_sync_count, 1)
             self.assertEqual(len(sensors_added), 14)
             self.assertEqual(len(climates_added), 6)
             self.assertEqual(len(covers_added), 2)
@@ -838,7 +862,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             await self.mock.push_late_discovered_device(tid_p8c_new, HW_TYPE_P8C, (1, 7, 8), 2)
             await self.mock.push_ac_zone_report(self.tid_ac, 4, 23)
             await asyncio.sleep(0.1)
-            self.assertEqual(len(lights_added), 16)
+            self.assertEqual(len(lights_added), 18)  # 16 P8C relay lights + 2 K8pro panel RGB config lights
             self.assertEqual(len(climates_added), 7)
             new_light = next(e for e in lights_added if e._tid == tid_p8c_new and e._channel == 1)
             await new_light.async_turn_on()
@@ -1216,6 +1240,224 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
             await players[0].async_media_pause()
         with self.assertRaises(ha_exc):
             await locks[0].async_lock()
+
+
+class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
+    """Verify K8pro time sync (CMD 0x07/0x08 sub 3) & display rules (0x62 sel=0x0F / sub=0x1F)."""
+
+    def test_cmd08_time_sync_and_cmd07_sub3_codec(self) -> None:
+        from datetime import datetime
+        from custom_components.thinkhome_p9s.protocol import (
+            build_cmd08_time_sync,
+            decode_p9s_datetime,
+        )
+
+        coord = "001AC10499998888"
+        dt = datetime(2026, 12, 2, 16, 31, 13)  # Wednesday -> isoweekday=3
+        frame = build_cmd08_time_sync(0x51, coord, dt)
+        # Verify exact golden bytes (LEN=0x14, 27B total, LE year 2026 = 0x07EA -> EA 07)
+        self.assertEqual(len(frame), 27)
+        self.assertEqual(
+            frame.hex().upper(),
+            "5AA5511408001AC10499998888000308EA070C0203101F0D8D5BB5",
+        )
+
+        parser = StreamParser5A()
+        store = P9SStateStore()
+        # Simulate P9S sending CMD 0x07 sub 3 with 2020-01-01 00:05:10
+        req_frame = build_5a(
+            0x01,
+            0x07,
+            bytes.fromhex(coord + "000308E40701010300050A"),
+        )
+        evs = store.apply_frame(parser.feed(req_frame)[0])
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["type"], "time_request")
+        self.assertEqual(store.gateway_time["year"], 2020)
+        self.assertEqual(store.gateway_time["minute"], 5)
+        self.assertEqual(decode_p9s_datetime(bytes.fromhex("EA070C0203101F0D"))["year"], 2026)
+
+    def test_panel_62_codecs_color_scaling_and_rx_decode(self) -> None:
+        from custom_components.thinkhome_p9s.const import (
+            PANEL_ITEM_POWER,
+            PANEL_ITEM_TEMP,
+            PANEL_ITEM_TIME,
+            PANEL_NIGHT_ALWAYS_ON,
+            PANEL_NIGHT_DIM_AT_NIGHT,
+            PANEL_OP_BG_COLOR,
+            PANEL_OP_IND_COLOR,
+        )
+        from custom_components.thinkhome_p9s.protocol import (
+            build_cmd10_panel_color,
+            build_cmd10_panel_night_mode,
+            build_cmd10_panel_show_item,
+            panel_rgb_7to8,
+            panel_rgb_8to7,
+        )
+
+        coord = "001AC10499998888"
+        k8 = "101BE203CCCC0001"
+
+        # 7-bit <-> 8-bit boundary round-trip
+        self.assertEqual(panel_rgb_8to7(255, 128, 0), (127, 64, 0))
+        self.assertEqual(panel_rgb_7to8(127, 0, 127), (255, 0, 255))
+
+        # Verify exact golden TX frames (39 bytes, LEN=0x20)
+        f_a1 = build_cmd10_panel_show_item(0x62, k8, PANEL_ITEM_TIME, True)
+        self.assertEqual(len(f_a1), 39)
+        self.assertEqual(
+            f_a1.hex().upper(),
+            "5AA562201000101BE203CCCC0001000000000F62000001A10104000000000000000000002E5BB5",
+        )
+        f_a3 = build_cmd10_panel_night_mode(0x61, coord, PANEL_NIGHT_ALWAYS_ON)
+        self.assertEqual(
+            f_a3.hex().upper(),
+            "5AA561201000001AC10499998888000000000F62000001A3000100000000000000000000B85BB5",
+        )
+        f_a4 = build_cmd10_panel_color(0x63, coord, PANEL_OP_BG_COLOR, 255, 255, 255)
+        self.assertEqual(
+            f_a4.hex().upper(),
+            "5AA563201000001AC10499998888000000000F62000001A4007F7F7F00000000000000003B5BB5",
+        )
+        f_a5 = build_cmd10_panel_color(0x64, coord, PANEL_OP_IND_COLOR, 0, 255, 0)
+        self.assertEqual(
+            f_a5.hex().upper(),
+            "5AA564201000001AC10499998888000000000F62000001A500007F000000000000000000385BB5",
+        )
+
+        # Decode real K8pro CMD 0x90 sub=0x1F fam=0x62 frames
+        parser = StreamParser5A()
+        store = P9SStateStore()
+        rx_bodies = [
+            "000001A1020100000000000000000000",  # power OFF
+            "000001A1010300000000000000000000",  # temp ON
+            "000001A1010400000000000000000000",  # time ON
+            "000001A3000200000000000000000000",  # night_off
+            "000001A4007F7F7F0000000000000000",  # bg white
+            "000001A500007F000000000000000000",  # ind green
+        ]
+        for body_hex in rx_bodies:
+            fr = build_5a(0, 0x90, bytes.fromhex(k8 + "FFFE011F62" + body_hex))
+            store.apply_frame(parser.feed(fr)[0])
+
+        self.assertIs(store.panel_displays[k8].show_power, False)
+        self.assertIs(store.panel_displays[k8].show_temp, True)
+        self.assertIs(store.panel_displays[k8].show_time, True)
+        self.assertEqual(store.panel_global.night_mode, PANEL_NIGHT_DIM_AT_NIGHT)
+        self.assertEqual(store.panel_global.bg_rgb, (255, 255, 255))
+        self.assertEqual(store.panel_global.ind_rgb, (0, 255, 0))
+        # Ensure 0x1F/0x62 did NOT pollute raw_devices
+        self.assertEqual(len(store.raw_devices), 0)
+
+    async def test_ha_k8pro_entities_auto_sync_and_slot0_bind(self) -> None:
+        from custom_components.thinkhome_p9s.const import (
+            HW_TYPE_K8PRO,
+            HW_TYPE_P9S,
+            PANEL_NIGHT_MODE_MAP,
+            PANEL_NIGHT_WHEN_DEVICE_ON,
+        )
+
+        pkg = importlib.import_module("custom_components.thinkhome_p9s")
+        btn_mod = importlib.import_module("custom_components.thinkhome_p9s.button")
+        sel_mod = importlib.import_module("custom_components.thinkhome_p9s.select")
+        light_mod = importlib.import_module("custom_components.thinkhome_p9s.light")
+        sw_mod = importlib.import_module("custom_components.thinkhome_p9s.switch")
+        ent_cat = sys.modules["homeassistant.helpers.entity"].EntityCategory
+        ha_exc = sys.modules["homeassistant.exceptions"].HomeAssistantError
+
+        coord = "001AC10499998888"
+        slot0 = "001AE10499998888"
+        k8 = "101BE203CCCC0001"
+
+        client = P9SClient("192.168.1.99", 3030)
+        client.state.connected = True
+        client.state.ready = True
+        client.state.coord_id = coord
+        client.state.host_tid = slot0
+        sent_frames: list[bytes] = []
+
+        class _DummyWriter:
+            def is_closing(self) -> bool:
+                return False
+
+        client._writer = _DummyWriter()  # type: ignore[assignment]
+
+        async def _capture_raw(raw: bytes) -> None:
+            sent_frames.append(raw)
+
+        client._send_raw = _capture_raw  # type: ignore[method-assign]
+        runtime = pkg.ThinkHomeRuntime(client=client, coord_id=coord, read_only=False)
+
+        t_host = client.state._ensure_discovered(slot0)
+        t_host.hw_type = HW_TYPE_P9S
+        t_k8 = client.state._ensure_discovered(k8)
+        t_k8.hw_type = HW_TYPE_K8PRO
+        client._session_bound.add(k8)
+
+        # Auto-reply CMD 0x08 sub 3 when P9S sends CMD 0x07 sub 3
+        parser = StreamParser5A()
+        req = build_5a(1, 0x07, bytes.fromhex(coord + "000308E407010103000000"))
+        await client._handle_frame(parser.feed(req)[0])
+        self.assertEqual(client.state.time_sync_count, 1)
+        self.assertTrue(any(f[4] == 0x08 and f[14] == 0x03 for f in sent_frames))
+
+        # Instantiate config entities
+        btn = btn_mod.ThinkHomeSyncTimeButton(runtime)
+        selects: list = []
+        lights: list = []
+        switches: list = []
+        sel_mod.DynamicSelectManager(runtime, selects.extend).sync_live_entities()
+        light_mod.DynamicLightManager(runtime, lights.extend).sync_live_entities()
+        sw_mod.DynamicSwitchManager(runtime, switches.extend).sync_live_entities()
+
+        self.assertEqual(btn.entity_category, ent_cat.CONFIG)
+        self.assertEqual(len(selects), 1)
+        self.assertEqual(selects[0].entity_category, ent_cat.CONFIG)
+        self.assertEqual(len(lights), 2)
+        self.assertTrue(all(e.entity_category == ent_cat.CONFIG for e in lights))
+        self.assertEqual(len(switches), 3)
+        self.assertTrue(all(e.entity_category == ent_cat.CONFIG for e in switches))
+
+        # Press sync button
+        sent_frames.clear()
+        await btn.async_press()
+        self.assertEqual(client.state.time_sync_count, 2)
+        self.assertEqual(sent_frames[-1][4], 0x08)
+
+        # Select night mode -> must bind slot0 (CMD 0x0A) first, then send op=0xA3!
+        sent_frames.clear()
+        await selects[0].async_select_option(PANEL_NIGHT_MODE_MAP[PANEL_NIGHT_WHEN_DEVICE_ON])
+        self.assertIn(slot0, client._session_bound)
+        self.assertEqual(sent_frames[0][4], 0x0A)  # slot0 bind
+        self.assertEqual(sent_frames[1][4], 0x10)  # op=0xA3
+        self.assertEqual(sent_frames[1][23], 0xA3)
+        self.assertEqual(selects[0].current_option, "设备开时显示")
+
+        # Set panel backlight color & indicator color
+        sent_frames.clear()
+        await lights[0].async_turn_on(rgb_color=(255, 0, 128))
+        await lights[1].async_turn_on(rgb_color=(0, 255, 0))
+        self.assertEqual(sent_frames[0][23], 0xA4)
+        self.assertEqual(sent_frames[1][23], 0xA5)
+        self.assertEqual(lights[1].rgb_color, (0, 255, 0))
+
+        # Toggle per-K8pro screen display switch (optimistic + op=0xA1)
+        sent_frames.clear()
+        await switches[0].async_turn_off()  # show_time = False (wait_ack timeout -> ok)
+        self.assertEqual(sent_frames[0][23], 0xA1)
+        self.assertEqual(sent_frames[0][24], 0x02)  # OFF
+        self.assertEqual(sent_frames[0][25], 0x04)  # TIME
+        self.assertIs(switches[0].is_on, False)
+
+        # Read-only mode blocks display rule writes, while time sync button stays allowed
+        runtime.read_only = True
+        with self.assertRaises(ha_exc):
+            await selects[0].async_select_option("始终显示")
+        with self.assertRaises(ha_exc):
+            await lights[0].async_turn_off()
+        with self.assertRaises(ha_exc):
+            await switches[0].async_turn_on()
+        await btn.async_press()  # clock sync remains safe & allowed
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ TCP 3030 & UDP 1011 protocols across all 12+ device families plus universal raw 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import socket
 from typing import Any
 
@@ -33,6 +34,14 @@ from .const import (
     FAM_SECURITY,
     FAM_SWITCH,
     HW_TYPE_P9S,
+    PANEL_ITEM_POWER,
+    PANEL_ITEM_TEMP,
+    PANEL_ITEM_TIME,
+    PANEL_NIGHT_MODE_MAP,
+    PANEL_OP_BG_COLOR,
+    PANEL_OP_IND_COLOR,
+    PANEL_OP_NIGHT_MODE,
+    PANEL_OP_SHOW_ITEM,
 )
 
 H5 = b"\x5a\xa5"
@@ -175,6 +184,142 @@ def build_cmdfe_discovery(
     cid = _parse_tid(coord_id_hex)
     code = b"\x11" if enable else b"\x10"
     return build_5a(seq, 0xFE, cid + b"\x00\x00\x00" + code)
+
+
+def build_cmd08_time_sync(
+    seq: int,
+    coord_id_hex: str,
+    dt: datetime | None = None,
+) -> bytes:
+    """CMD 0x08 sub 3: Sync wall clock to P9S gateway & broadcast on RS-485 (K8pro clock).
+
+    Firmware verified (frame_5a_parser 0x08013962..0x08013a36 & FUN_08011dec):
+      DATA = coord_id[8] + 00 03 08 + year_lo year_hi month day weekday(1..7) hour min sec
+      LEN  = 0x14 (19B DATA, 27B total). Safe in active sessions (unlike sub=2).
+    """
+    cid = _parse_tid(coord_id_hex)
+    now = dt if dt is not None else datetime.now()
+    if not (1970 <= now.year <= 2099):
+        raise ValueError(f"P9S year must be 1970..2099, got {now.year}")
+    payload = bytes(
+        (
+            now.year & 0xFF,
+            (now.year >> 8) & 0xFF,
+            now.month,
+            now.day,
+            now.isoweekday(),
+            now.hour,
+            now.minute,
+            now.second,
+        )
+    )
+    return build_5a(seq, 0x08, cid + b"\x00\x03\x08" + payload)
+
+
+def decode_p9s_datetime(payload: bytes) -> dict[str, int] | None:
+    """Decode P9S 8-byte datetime payload from CMD 0x07 sub 3."""
+    if len(payload) < 8:
+        return None
+    year = payload[0] | (payload[1] << 8)
+    return {
+        "year": year,
+        "month": payload[2],
+        "day": payload[3],
+        "weekday": payload[4],
+        "hour": payload[5],
+        "minute": payload[6],
+        "second": payload[7],
+    }
+
+
+def panel_rgb_8to7(r: int, g: int, b: int) -> tuple[int, int, int]:
+    """Scale UI 8-bit RGB (0..255) to K8pro hardware 7-bit PWM (0..127)."""
+    return (
+        max(0, min(127, int(round(max(0, min(255, int(r))) * 127 / 255)))),
+        max(0, min(127, int(round(max(0, min(255, int(g))) * 127 / 255)))),
+        max(0, min(127, int(round(max(0, min(255, int(b))) * 127 / 255)))),
+    )
+
+
+def panel_rgb_7to8(r7: int, g7: int, b7: int) -> tuple[int, int, int]:
+    """Scale K8pro hardware 7-bit PWM (0..127) to UI 8-bit RGB (0..255)."""
+    return (
+        max(0, min(255, int(round(max(0, min(127, int(r7))) * 255 / 127)))),
+        max(0, min(255, int(round(max(0, min(127, int(g7))) * 255 / 127)))),
+        max(0, min(255, int(round(max(0, min(127, int(b7))) * 255 / 127)))),
+    )
+
+
+def build_cmd10_panel_cfg(
+    seq: int,
+    target_tid_hex: str,
+    wire_op: int,
+    payload12: bytes,
+) -> bytes:
+    """CMD 0x10 sel=0x0F fam=0x62 (31-byte DATA, LEN=0x20): K8pro panel display rule write.
+
+    Firmware & live-verified (frame_5a_parser L20222 + FUN_0800adf4):
+      DATA = 00 + target_tid[8] + 00 00 00 00 + 0F 62 00 00 01 + wire_op + payload12[12]
+    """
+    if len(payload12) != 12:
+        raise ValueError(f"panel cfg payload must be 12 bytes, got {len(payload12)}")
+    tid = _parse_tid(target_tid_hex)
+    data = (
+        b"\x00"
+        + tid
+        + b"\x00\x00\x00\x00\x0f\x62\x00\x00\x01"
+        + bytes((wire_op & 0xFF,))
+        + bytes(payload12)
+    )
+    return build_5a(seq, 0x10, data)
+
+
+def build_cmd10_panel_show_item(
+    seq: int,
+    tid_hex: str,
+    item: int,
+    enabled: bool,
+) -> bytes:
+    """CMD 0x10 sel=0x0F fam=0x62 op=0xA1: Toggle per-K8pro screen item (1=Power, 3=Temp, 4=Time)."""
+    if item not in (PANEL_ITEM_POWER, PANEL_ITEM_TEMP, PANEL_ITEM_TIME):
+        raise ValueError(f"unsupported K8pro show item: {item} (expected 1, 3, or 4)")
+    payload = bytes((0x01 if enabled else 0x02, item)) + b"\x00" * 10
+    return build_cmd10_panel_cfg(seq, tid_hex, PANEL_OP_SHOW_ITEM, payload)
+
+
+def build_cmd10_panel_night_mode(
+    seq: int,
+    coord_id_hex: str,
+    mode: int,
+) -> bytes:
+    """CMD 0x10 sel=0x0F fam=0x62 op=0xA3: Global panel night/indicator display rule (0/1/2/4)."""
+    if mode not in PANEL_NIGHT_MODE_MAP:
+        raise ValueError(f"unsupported K8pro night mode: {mode} (expected 0, 1, 2, or 4)")
+    payload = bytes((0x00, mode)) + b"\x00" * 10
+    return build_cmd10_panel_cfg(seq, coord_id_hex, PANEL_OP_NIGHT_MODE, payload)
+
+
+def build_cmd10_panel_color(
+    seq: int,
+    coord_id_hex: str,
+    wire_op: int,
+    r: int,
+    g: int,
+    b: int,
+    *,
+    is_7bit: bool = False,
+) -> bytes:
+    """CMD 0x10 sel=0x0F fam=0x62 op=0xA4 (backlight) / 0xA5 (indicator): Global panel RGB color."""
+    if wire_op not in (PANEL_OP_BG_COLOR, PANEL_OP_IND_COLOR):
+        raise ValueError(f"panel color wire_op must be 0xA4 or 0xA5, got 0x{wire_op:02X}")
+    if is_7bit:
+        r7 = max(0, min(127, int(r)))
+        g7 = max(0, min(127, int(g)))
+        b7 = max(0, min(127, int(b)))
+    else:
+        r7, g7, b7 = panel_rgb_8to7(r, g, b)
+    payload = bytes((0x00, r7, g7, b7)) + b"\x00" * 8
+    return build_cmd10_panel_cfg(seq, coord_id_hex, wire_op, payload)
 
 
 def build_cmd10_raw(
@@ -601,6 +746,26 @@ class F1LockState:
 
 
 @dataclass
+class PanelDisplayState:
+    """Per-K8pro screen alternating display flags (CMD 0x90 sub=0x1F fam=0x62 op=0xA1)."""
+
+    show_power: bool | None = None
+    show_temp: bool | None = None
+    show_time: bool | None = None
+
+
+@dataclass
+class PanelGlobalConfig:
+    """Global K8pro wall-panel display & lighting rules (ops 0xA3 / 0xA4 / 0xA5)."""
+
+    night_mode: int | None = None
+    bg_rgb: tuple[int, int, int] | None = None
+    bg_rgb7: tuple[int, int, int] | None = None
+    ind_rgb: tuple[int, int, int] | None = None
+    ind_rgb7: tuple[int, int, int] | None = None
+
+
+@dataclass
 class RawDeviceState:
     family: int
     route: int
@@ -620,6 +785,9 @@ class P9SStateStore:
     rx_frame_count: int = 0
     rx_cmd90_count: int = 0
     heartbeat_count: int = 0
+    gateway_time: dict[str, int] | None = None
+    last_time_sync_iso: str | None = None
+    time_sync_count: int = 0
     bound_terminals: dict[str, dict[str, Any]] = field(default_factory=dict)
     discovered_terminals: dict[str, DiscoveredTerminal] = field(default_factory=dict)
     switches: dict[tuple[str, int], bool] = field(default_factory=dict)
@@ -627,6 +795,8 @@ class P9SStateStore:
     rgbws: dict[tuple[str, int], RGBWState] = field(default_factory=dict)
     power_meters: dict[str, PowerMeterState] = field(default_factory=dict)
     env_sensors: dict[str, EnvSensorState] = field(default_factory=dict)
+    panel_displays: dict[str, PanelDisplayState] = field(default_factory=dict)
+    panel_global: PanelGlobalConfig = field(default_factory=PanelGlobalConfig)
     ac_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     floor_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     fresh_airs: dict[tuple[str, int], FreshAirState] = field(default_factory=dict)
@@ -683,6 +853,10 @@ class P9SStateStore:
             elif subtype == 2 and len(payload) >= 5:
                 self.fw_version = f"{payload[2]}.{payload[3]}.{payload[4]}"
                 events.append({"type": "gateway_fw", "fw_version": self.fw_version})
+            elif subtype == 3 and len(payload) >= 8:
+                dt_info = decode_p9s_datetime(payload)
+                self.gateway_time = dt_info
+                events.append({"type": "time_request", "tid": tid, "time": dt_info})
             elif subtype == 5 and len(payload) >= 5:
                 hw_type = (payload[0] << 8) | payload[1]
                 version = f"{payload[2]}.{payload[3]}.{payload[4]}"
@@ -1041,6 +1215,71 @@ class P9SStateStore:
             else:
                 sec.triggered = val != 0
             events.append({"type": "security", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
+            return events
+
+        # 11b. K8pro panel display & lighting configuration echo: sub_cmd=0x1F, family=0x62
+        if sub_cmd == 0x1F and family == FAM_PANEL_SYNC and len(attr) >= 5:
+            op = attr[0]
+            if op == PANEL_OP_SHOW_ITEM:
+                enabled = attr[1] != 0x02
+                item = attr[2]
+                pd = self.panel_displays.setdefault(tid, PanelDisplayState())
+                if item == PANEL_ITEM_POWER:
+                    pd.show_power = enabled
+                elif item == PANEL_ITEM_TEMP:
+                    pd.show_temp = enabled
+                elif item == PANEL_ITEM_TIME:
+                    pd.show_time = enabled
+                else:
+                    return events
+                events.append(
+                    {
+                        "type": "panel_display",
+                        "tid": tid,
+                        "route": item,
+                        "op": op,
+                        "item": item,
+                        "enabled": enabled,
+                        "val": 1 if enabled else 0,
+                    }
+                )
+                return events
+            if op == PANEL_OP_NIGHT_MODE:
+                mode = attr[2]
+                if mode in PANEL_NIGHT_MODE_MAP:
+                    self.panel_global.night_mode = mode
+                    events.append(
+                        {
+                            "type": "panel_global",
+                            "tid": tid,
+                            "route": 1,
+                            "op": op,
+                            "night_mode": mode,
+                            "val": mode,
+                        }
+                    )
+                return events
+            if op in (PANEL_OP_BG_COLOR, PANEL_OP_IND_COLOR):
+                r7, g7, b7 = attr[2], attr[3], attr[4]
+                rgb8 = panel_rgb_7to8(r7, g7, b7)
+                if op == PANEL_OP_BG_COLOR:
+                    self.panel_global.bg_rgb7 = (r7, g7, b7)
+                    self.panel_global.bg_rgb = rgb8
+                else:
+                    self.panel_global.ind_rgb7 = (r7, g7, b7)
+                    self.panel_global.ind_rgb = rgb8
+                events.append(
+                    {
+                        "type": "panel_global",
+                        "tid": tid,
+                        "route": 1,
+                        "op": op,
+                        "rgb": rgb8,
+                        "rgb7": (r7, g7, b7),
+                        "val": (r7 << 16) | (g7 << 8) | b7,
+                    }
+                )
+                return events
             return events
 
         # 12. Universal raw fallback for any other family (0x41/0x51/0x62/0x71/future)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import logging
 from typing import Any
 
@@ -20,6 +21,13 @@ from .const import (
     DiscoveredTerminal,
     FAM_CURTAIN,
     FAM_KEYPAD_10,
+    NAME_TO_PANEL_NIGHT_MODE,
+    PANEL_ITEM_POWER,
+    PANEL_ITEM_TEMP,
+    PANEL_ITEM_TIME,
+    PANEL_NIGHT_MODE_MAP,
+    PANEL_OP_BG_COLOR,
+    PANEL_OP_IND_COLOR,
     PLATFORMS,
 )
 from .protocol import SEC_CFG_OP_B2
@@ -118,10 +126,75 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
             int(d.get("op", 0)),
         )
 
+    async def _handle_sync_time(call: Any) -> None:
+        d = call.data
+        entries: dict[str, Any] = hass.data.get(DOMAIN, {})
+        runtimes = [v for v in entries.values() if isinstance(v, ThinkHomeRuntime)]
+        if not runtimes:
+            raise HomeAssistantError("未找到运行中的 ThinkHome P9S 网关实例。")
+        target_cid = str(d.get("coord_id") or "").replace(" ", "").replace(":", "").replace("-", "").upper()
+        dt_val: datetime | None = None
+        if d.get("datetime"):
+            dt_val = datetime.fromisoformat(str(d["datetime"]))
+        matched = [
+            rt for rt in runtimes if not target_cid or rt.coord_id.upper() == target_cid
+        ]
+        if not matched:
+            matched = [runtimes[0]]
+        for rt in matched:
+            await rt.client.async_sync_time(dt_val)
+
+    async def _handle_set_panel_display(call: Any) -> None:
+        d = call.data
+        tid = str(d["tid"])
+        rt = _resolve_runtime_for_tid(hass, tid)
+        if not rt.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，禁止修改面板显示规则。")
+        for key, item in (
+            ("show_time", PANEL_ITEM_TIME),
+            ("show_temp", PANEL_ITEM_TEMP),
+            ("show_power", PANEL_ITEM_POWER),
+        ):
+            if key in d and d[key] is not None:
+                await rt.client.async_set_panel_show_item(tid, item, bool(d[key]), wait_ack=True)
+
+    async def _handle_set_panel_light(call: Any) -> None:
+        d = call.data
+        entries: dict[str, Any] = hass.data.get(DOMAIN, {})
+        runtimes = [v for v in entries.values() if isinstance(v, ThinkHomeRuntime)]
+        if not runtimes:
+            raise HomeAssistantError("未找到运行中的 ThinkHome P9S 网关实例。")
+        target_cid = str(d.get("coord_id") or "").replace(" ", "").replace(":", "").replace("-", "").upper()
+        rt = next((r for r in runtimes if target_cid and r.coord_id.upper() == target_cid), runtimes[0])
+        if not rt.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，禁止修改面板灯光与夜间显示规则。")
+        if "night_mode" in d and d["night_mode"] is not None:
+            raw_mode = d["night_mode"]
+            if isinstance(raw_mode, int):
+                mode = raw_mode
+            elif str(raw_mode).isdigit():
+                mode = int(str(raw_mode))
+            else:
+                mode = NAME_TO_PANEL_NIGHT_MODE.get(str(raw_mode), -1)
+            if mode not in PANEL_NIGHT_MODE_MAP:
+                raise HomeAssistantError(f"不支持的夜间显示模式：{raw_mode}")
+            await rt.client.async_set_panel_night_mode(mode, wait_ack=False)
+        for key, op in (("bg_rgb", PANEL_OP_BG_COLOR), ("ind_rgb", PANEL_OP_IND_COLOR)):
+            rgb = d.get(key)
+            if rgb is not None:
+                if not isinstance(rgb, (list, tuple)) or len(rgb) != 3:
+                    raise HomeAssistantError(f"{key} 必须是包含 3 个 0..255 整数的 RGB 列表")
+                await rt.client.async_set_panel_color(
+                    op, int(rgb[0]), int(rgb[1]), int(rgb[2]), wait_ack=False
+                )
+
     hass.services.async_register(DOMAIN, "send_raw_command", _handle_send_raw)
     hass.services.async_register(DOMAIN, "trigger_keypad_scene", _handle_trigger_scene)
     hass.services.async_register(DOMAIN, "set_security_arm", _handle_security_arm)
     hass.services.async_register(DOMAIN, "query_device", _handle_query_device)
+    hass.services.async_register(DOMAIN, "sync_time", _handle_sync_time)
+    hass.services.async_register(DOMAIN, "set_panel_display", _handle_set_panel_display)
+    hass.services.async_register(DOMAIN, "set_panel_light", _handle_set_panel_light)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

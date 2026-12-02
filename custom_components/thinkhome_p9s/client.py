@@ -11,6 +11,7 @@ Live dynamic discovery architecture (zero snapshotted device lists):
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import logging
 from typing import Awaitable, Callable, Sequence
 
@@ -19,6 +20,14 @@ from .const import (
     CURTAIN_VAL_OPEN,
     CURTAIN_VAL_STOP,
     DEFAULT_DISCOVERY_WINDOW_SECONDS,
+    HW_TYPE_P9S,
+    PANEL_ITEM_POWER,
+    PANEL_ITEM_TEMP,
+    PANEL_ITEM_TIME,
+    PANEL_OP_BG_COLOR,
+    PANEL_OP_IND_COLOR,
+    PANEL_OP_NIGHT_MODE,
+    PANEL_OP_SHOW_ITEM,
 )
 from .discovery import (
     ConnectionFactory,
@@ -60,6 +69,7 @@ from .protocol import (
     MUS_OP_TRANSPORT,
     MUS_OP_VOLUME,
     P9SStateStore,
+    PanelDisplayState,
     RGBW_OP_BRIGHTNESS,
     RGBW_OP_MODE,
     RGBW_OP_RGB,
@@ -68,6 +78,7 @@ from .protocol import (
     StreamParser5A,
     build_cmd02_challenge,
     build_cmd05_login_ok,
+    build_cmd08_time_sync,
     build_cmd0a_bind,
     build_cmd10_ac,
     build_cmd10_curtain,
@@ -78,6 +89,9 @@ from .protocol import (
     build_cmd10_fresh_air,
     build_cmd10_keypad_scene,
     build_cmd10_music,
+    build_cmd10_panel_color,
+    build_cmd10_panel_night_mode,
+    build_cmd10_panel_show_item,
     build_cmd10_query,
     build_cmd10_raw,
     build_cmd10_rgbw,
@@ -85,6 +99,8 @@ from .protocol import (
     build_cmd10_single_power,
     build_cmd16_heartbeat_ack,
     build_cmdfe_discovery,
+    panel_rgb_7to8,
+    panel_rgb_8to7,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -119,6 +135,7 @@ class P9SClient:
         discovery_window: float = DEFAULT_DISCOVERY_WINDOW_SECONDS,
         rediscover_after_failures: int = 4,
         rediscover_cooldown: float = 60.0,
+        auto_time_sync: bool = True,
         connection_factory: ConnectionFactory = _default_open_connection,
         rediscover_fn: RediscoverFn | None = None,
     ) -> None:
@@ -135,6 +152,7 @@ class P9SClient:
         self.discovery_window = max(0.0, discovery_window)
         self.rediscover_after_failures = max(1, rediscover_after_failures)
         self.rediscover_cooldown = max(0.0, rediscover_cooldown)
+        self._auto_time_sync = auto_time_sync
         self._connection_factory = connection_factory
         self._rediscover_fn = rediscover_fn
 
@@ -149,7 +167,9 @@ class P9SClient:
         self._seq = 1
         self._session_bound: set[str] = set()
         self._session_was_ready = False
+        self._in_discovery_window = False
         self._last_rediscover_ts: float = -1e9
+        self._last_time_sync_mono: float = -1e9
         # (tid, channel) -> list of pending (expected_on, Future[bool])
         self._pending_switch_acks: dict[
             tuple[str, int], list[tuple[bool, asyncio.Future[bool]]]
@@ -655,6 +675,157 @@ class P9SClient:
         frame = build_cmd10_raw(self._next_seq(), tid_up, sel, family, route, d18, d19, d20, d21)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
+    async def async_sync_time(self, dt: datetime | None = None) -> datetime:
+        """Sync wall-clock datetime to P9S gateway via CMD 0x08 sub 3 (broadcasts to K8pro over RS-485)."""
+        if not self.state.connected or self._writer is None or self._writer.is_closing():
+            raise ConnectionError("P9S TCP connection is not open")
+        coord_id = self.state.coord_id or self.expected_coord_id
+        if not coord_id:
+            raise ConnectionError("P9S coord_id is not known yet")
+        now = dt if dt is not None else datetime.now()
+        frame = build_cmd08_time_sync(self._next_seq(), coord_id, now)
+        await self._send_raw(frame)
+        self.state.last_time_sync_iso = now.isoformat(timespec="seconds")
+        self.state.time_sync_count += 1
+        try:
+            self._last_time_sync_mono = asyncio.get_running_loop().time()
+        except RuntimeError:
+            pass
+        _LOGGER.info(
+            "Synced P9S/K8pro wall clock (%s) -> %s",
+            coord_id,
+            self.state.last_time_sync_iso,
+        )
+        self._notify()
+        return now
+
+    async def _ensure_host_slot0_bound(self) -> str:
+        """Ensure P9S slot 0 (hw_type=0x0038 host_tid) is bound before global fam=0x62 writes."""
+        if not self.state.ready:
+            raise ConnectionError("P9S session is not ready (handshake incomplete)")
+        coord_id = self.state.coord_id or self.expected_coord_id
+        if not coord_id:
+            raise ConnectionError("P9S coord_id is not known yet")
+        host_tid = self.state.host_tid
+        if not host_tid:
+            for tid_cand, term in self.state.discovered_terminals.items():
+                if term.hw_type == HW_TYPE_P9S:
+                    host_tid = tid_cand
+                    self.state.host_tid = tid_cand
+                    break
+        if host_tid and host_tid not in self._session_bound:
+            await self._bind_if_needed(host_tid)
+            await asyncio.sleep(0.15)
+        return coord_id
+
+    async def async_set_panel_show_item(
+        self,
+        tid: str,
+        item: int,
+        enabled: bool,
+        *,
+        wait_ack: bool = True,
+        timeout: float = 3.0,
+    ) -> bool:
+        """Toggle per-K8pro screen alternating item (op=0xA1: 1=Power, 3=Temp, 4=Time)."""
+        tid_up = tid.upper()
+        frame = build_cmd10_panel_show_item(self._next_seq(), tid_up, item, enabled)
+        pd = self.state.panel_displays.setdefault(tid_up, PanelDisplayState())
+        if item == PANEL_ITEM_POWER:
+            pd.show_power = enabled
+        elif item == PANEL_ITEM_TEMP:
+            pd.show_temp = enabled
+        elif item == PANEL_ITEM_TIME:
+            pd.show_time = enabled
+        self._notify()
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("panel_display", tid_up, item, PANEL_OP_SHOW_ITEM),
+            expected_val=1 if enabled else 0,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_panel_night_mode(
+        self,
+        mode: int,
+        *,
+        wait_ack: bool = False,
+        timeout: float = 5.0,
+    ) -> bool:
+        """Set global K8pro night/indicator display rule (op=0xA3: 0=off, 1=always, 2=night_off, 4=when_on)."""
+        coord_id = await self._ensure_host_slot0_bound()
+        frame = build_cmd10_panel_night_mode(self._next_seq(), coord_id, mode)
+        self.state.panel_global.night_mode = mode
+        self._notify()
+        if not wait_ack:
+            await self._send_raw(frame)
+            return True
+        ack_key = ("panel_global", coord_id, 1, PANEL_OP_NIGHT_MODE)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        self._pending_cmd_acks.setdefault(ack_key, []).append((mode, fut))
+        try:
+            await self._send_raw(frame)
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                return False
+        finally:
+            waiters = self._pending_cmd_acks.get(ack_key)
+            if waiters:
+                self._pending_cmd_acks[ack_key] = [w for w in waiters if w[1] is not fut]
+                if not self._pending_cmd_acks[ack_key]:
+                    del self._pending_cmd_acks[ack_key]
+
+    async def async_set_panel_color(
+        self,
+        op: int,
+        r: int,
+        g: int,
+        b: int,
+        *,
+        is_7bit: bool = False,
+        wait_ack: bool = False,
+        timeout: float = 5.0,
+    ) -> bool:
+        """Set global K8pro backlight (0xA4) or indicator (0xA5) RGB color."""
+        coord_id = await self._ensure_host_slot0_bound()
+        frame = build_cmd10_panel_color(self._next_seq(), coord_id, op, r, g, b, is_7bit=is_7bit)
+        if is_7bit:
+            rgb7 = (max(0, min(127, int(r))), max(0, min(127, int(g))), max(0, min(127, int(b))))
+        else:
+            rgb7 = panel_rgb_8to7(r, g, b)
+        rgb8 = panel_rgb_7to8(*rgb7)
+        if op == PANEL_OP_BG_COLOR:
+            self.state.panel_global.bg_rgb7 = rgb7
+            self.state.panel_global.bg_rgb = rgb8
+        else:
+            self.state.panel_global.ind_rgb7 = rgb7
+            self.state.panel_global.ind_rgb = rgb8
+        self._notify()
+        if not wait_ack:
+            await self._send_raw(frame)
+            return True
+        expected_val = (rgb7[0] << 16) | (rgb7[1] << 8) | rgb7[2]
+        ack_key = ("panel_global", coord_id, 1, op)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        self._pending_cmd_acks.setdefault(ack_key, []).append((expected_val, fut))
+        try:
+            await self._send_raw(frame)
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                return False
+        finally:
+            waiters = self._pending_cmd_acks.get(ack_key)
+            if waiters:
+                self._pending_cmd_acks[ack_key] = [w for w in waiters if w[1] is not fut]
+                if not self._pending_cmd_acks[ack_key]:
+                    del self._pending_cmd_acks[ack_key]
+
     def _cancel_pending_acks(self, exc: Exception) -> None:
         for waiters in self._pending_switch_acks.values():
             for _, fut in waiters:
@@ -691,6 +862,18 @@ class P9SClient:
                     await self._bind_if_needed(ev["tid"])
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug("Failed auto-binding discovered tid %s: %s", ev["tid"], err)
+            elif ev.get("type") == "time_request":
+                if (
+                    self._auto_time_sync
+                    and not self._in_discovery_window
+                    and (self.state.coord_id or self.expected_coord_id)
+                ):
+                    now_mono = asyncio.get_running_loop().time()
+                    if (now_mono - self._last_time_sync_mono) >= 5.0:
+                        try:
+                            await self.async_sync_time()
+                        except Exception as err:  # noqa: BLE001
+                            _LOGGER.debug("Failed auto time sync on CMD 0x07 sub 3: %s", err)
             elif ev.get("type") == "switch":
                 key = (ev["tid"], ev["channel"])
                 actual_on = bool(ev["on"])
@@ -707,8 +890,23 @@ class P9SClient:
                         self._pending_switch_acks[key] = remaining
                     else:
                         del self._pending_switch_acks[key]
-            elif ev.get("type") in ("ac_zone", "floor_zone", "curtain", "dimmer", "rgbw", "fresh_air", "music"):
-                ack_key = (ev["type"], ev["tid"], ev["route"], ev["op"])
+            elif ev.get("type") in (
+                "ac_zone",
+                "floor_zone",
+                "curtain",
+                "dimmer",
+                "rgbw",
+                "fresh_air",
+                "music",
+                "panel_display",
+                "panel_global",
+            ):
+                ack_tid = (
+                    (self.state.coord_id or self.expected_coord_id or ev["tid"])
+                    if ev.get("type") == "panel_global"
+                    else ev["tid"]
+                )
+                ack_key = (ev["type"], ack_tid, ev["route"], ev["op"])
                 actual_val = ev.get("val")
                 waiters = self._pending_cmd_acks.get(ack_key)
                 if waiters and actual_val is not None:
@@ -832,6 +1030,7 @@ class P9SClient:
         async def _close_discovery_later(cid: str, delay: float) -> None:
             nonlocal discovery_opened
             await asyncio.sleep(delay)
+            self._in_discovery_window = False
             if discovery_opened and not self._stop_event.is_set():
                 try:
                     await self._send_raw(
@@ -845,6 +1044,13 @@ class P9SClient:
                     )
                 except Exception:  # noqa: BLE001
                     pass
+            # Sync wall clock AFTER the ~35s F0 bus sweep finishes so CMD 0x08 sub 3 never
+            # interrupts P9S's initial 0x1F K8pro config dump!
+            if self._auto_time_sync and not self._stop_event.is_set():
+                try:
+                    await self.async_sync_time()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Post-discovery auto time sync failed: %s", err)
 
         try:
             # Step 1: CMD 0x02 auth challenge -> wait CMD 0x03
@@ -873,6 +1079,7 @@ class P9SClient:
 
             # Step 2: ALWAYS open RAM discovery flag *0x200001C6 = 1 around CMD 0x05(0x01)
             # so P9S dynamically discovers ALL live RS-485 sub-devices on every session!
+            self._in_discovery_window = True
             await self._send_raw(
                 build_cmdfe_discovery(self.state.coord_id, enable=True, seq=self._next_seq())
             )
@@ -942,6 +1149,7 @@ class P9SClient:
                 except Exception:  # noqa: BLE001
                     pass
             self._cancel_pending_acks(ConnectionError("P9S connection dropped"))
+            self._in_discovery_window = False
             self.state.connected = False
             self.state.ready = False
             self._ready_event.clear()

@@ -164,3 +164,77 @@ query_device:
           min: 0
           max: 255
           mode: box
+
+sync_time:
+  name: 同步网关与 K8pro 面板时间
+  description: 通过 CMD 0x08 sub 3 将本地时间推送给 P9S 网关并广播到全部 K8pro 墙壁面板。
+  fields:
+    coord_id:
+      name: 网关 Coord ID（可选）
+      description: 留空则同步全部已连接的 P9S 网关
+      required: false
+      selector:
+        text:
+    datetime:
+      name: 指定时间（可选，ISO 格式）
+      description: 留空默认使用 Home Assistant 当前本地时间（例如 2026-12-02T18:30:00）
+      required: false
+      selector:
+        text:
+
+set_panel_display:
+  name: 设置 K8pro 面板屏幕显示项
+  description: 按单个 K8pro 面板独立开关屏幕轮播内容（时间、温度、电量，family 0x62 op=0xA1）。
+  fields:
+    tid:
+      name: K8pro 终端 TID
+      description: 16 位十六进制 K8pro 终端 ID
+      required: true
+      selector:
+        text:
+    show_time:
+      name: 屏幕显示时间
+      required: false
+      selector:
+        boolean:
+    show_temp:
+      name: 屏幕显示温度
+      required: false
+      selector:
+        boolean:
+    show_power:
+      name: 屏幕显示电量
+      required: false
+      selector:
+        boolean:
+
+set_panel_light:
+  name: 设置面板夜间显示规则与背光/指示灯颜色
+  description: 统一设置全屋 K8pro 墙壁面板的夜间指示灯规则（op=0xA3）及背光/按键指示灯 RGB 颜色（op=0xA4/0xA5）。
+  fields:
+    coord_id:
+      name: 网关 Coord ID（可选）
+      required: false
+      selector:
+        text:
+    night_mode:
+      name: 夜间显示规则
+      description: off(0)=关闭指示灯, always_on(1)=始终显示, when_device_on(4)=设备开时显示, night_off(2)=夜间不显示(18:00-06:00)
+      required: false
+      selector:
+        select:
+          options:
+            - "off"
+            - "always_on"
+            - "when_device_on"
+            - "night_off"
+    bg_rgb:
+      name: 面板背光颜色 (RGB)
+      required: false
+      selector:
+        color_rgb:
+    ind_rgb:
+      name: 面板指示灯颜色 (RGB)
+      required: false
+      selector:
+        color_rgb:

@@ -28,6 +28,8 @@ PLATFORMS: tuple[str, ...] = (
     "fan",
     "media_player",
     "lock",
+    "button",
+    "select",
 )
 
 # Wire family codes (P9S firmware frame_5a_parser 0x080137E0 & frame_5a_builder_dispatch 0x0800F344)
@@ -77,6 +79,39 @@ BREAKER_HW_TYPES: frozenset[int] = frozenset({HW_TYPE_P9C, HW_TYPE_BREAKER_A, HW
 DIMMER_HW_TYPES: frozenset[int] = frozenset(
     {HW_TYPE_DIMMER_4CH, HW_TYPE_DIMMER_8CH, HW_TYPE_DIMMER_DALI, HW_TYPE_DIMMER_CCT}
 )
+PANEL_HW_TYPES: frozenset[int] = frozenset({HW_TYPE_K8PRO, HW_TYPE_PANEL_16})
+
+# K8pro / Wall panel display rules (family 0x62, sel=0x0F TX / sub=0x1F RX; firmware FUN_0800adf4 + live-verified)
+PANEL_OP_SHOW_ITEM = 0xA1    # Per-K8pro screen display toggle (payload: [0x01=ON|0x02=OFF, item_id])
+PANEL_OP_NIGHT_MODE = 0xA3   # Global night/indicator display rule (target=coord_id/slot0, payload: [0x00, mode])
+PANEL_OP_BG_COLOR = 0xA4     # Global panel backlight RGB color (7-bit 0..127, payload: [0x00, R7, G7, B7])
+PANEL_OP_IND_COLOR = 0xA5    # Global panel button indicator RGB color (7-bit 0..127, payload: [0x00, R7, G7, B7])
+
+PANEL_ITEM_POWER = 0x01      # 显示电量 (RS-485 reg 0x11)
+PANEL_ITEM_TEMP = 0x03       # 显示温度 (RS-485 reg 0x12)
+PANEL_ITEM_TIME = 0x04       # 显示时间 (RS-485 reg 0x13)
+
+PANEL_NIGHT_OFF = 0x00             # 关闭指示灯
+PANEL_NIGHT_ALWAYS_ON = 0x01       # 始终显示
+PANEL_NIGHT_DIM_AT_NIGHT = 0x02    # 夜间不显示 (18:00-06:00)
+PANEL_NIGHT_WHEN_DEVICE_ON = 0x04  # 设备开时显示
+
+PANEL_NIGHT_MODE_MAP: dict[int, str] = {
+    PANEL_NIGHT_OFF: "关闭指示灯",
+    PANEL_NIGHT_ALWAYS_ON: "始终显示",
+    PANEL_NIGHT_WHEN_DEVICE_ON: "设备开时显示",
+    PANEL_NIGHT_DIM_AT_NIGHT: "夜间不显示 (18:00-06:00)",
+}
+PANEL_NIGHT_MODE_KEY_MAP: dict[int, str] = {
+    PANEL_NIGHT_OFF: "off",
+    PANEL_NIGHT_ALWAYS_ON: "always_on",
+    PANEL_NIGHT_WHEN_DEVICE_ON: "when_device_on",
+    PANEL_NIGHT_DIM_AT_NIGHT: "night_off",
+}
+NAME_TO_PANEL_NIGHT_MODE: dict[str, int] = {
+    **{v: k for k, v in PANEL_NIGHT_MODE_MAP.items()},
+    **{v: k for k, v in PANEL_NIGHT_MODE_KEY_MAP.items()},
+}
 
 
 @dataclass(frozen=True)

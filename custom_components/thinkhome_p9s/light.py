@@ -17,7 +17,9 @@ from homeassistant.components.light import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import (
@@ -29,9 +31,12 @@ from .const import (
     HW_TYPE_P8C,
     HW_TYPE_RELAY_8CH_A,
     HW_TYPE_RGBW_2CH,
+    PANEL_HW_TYPES,
+    PANEL_OP_BG_COLOR,
+    PANEL_OP_IND_COLOR,
 )
 from .entity import ThinkHomeEntity
-from .protocol import DimmerState, RGBWState
+from .protocol import DimmerState, RGBWState, panel_rgb_8to7
 
 
 class DynamicLightManager:
@@ -47,6 +52,7 @@ class DynamicLightManager:
         self._created: set[tuple[str, int]] = set()
         self._dimmer_created: set[tuple[str, int]] = set()
         self._rgbw_created: set[tuple[str, int]] = set()
+        self._panel_lights_created = False
 
     def sync_live_entities(self) -> list[LightEntity]:
         new_entities: list[LightEntity] = []
@@ -106,6 +112,37 @@ class DynamicLightManager:
             if (tid, rt) not in self._rgbw_created:
                 self._rgbw_created.add((tid, rt))
                 new_entities.append(ThinkHomeRGBWLight(self._runtime, tid, rt))
+
+        # 4. Global K8pro panel backlight & indicator RGB config lights (0x62 op=0xA4/0xA5)
+        if not self._panel_lights_created:
+            has_panel = (
+                st.panel_global.bg_rgb is not None
+                or st.panel_global.ind_rgb is not None
+                or bool(st.panel_displays)
+                or any(t.hw_type in PANEL_HW_TYPES for t in self._runtime.terminals.values())
+            )
+            if has_panel:
+                self._panel_lights_created = True
+                new_entities.append(
+                    ThinkHomePanelColorLight(
+                        self._runtime,
+                        PANEL_OP_BG_COLOR,
+                        "panel_bg_color",
+                        "面板背光颜色",
+                        default_rgb=(255, 255, 255),
+                        icon="mdi:palette-outline",
+                    )
+                )
+                new_entities.append(
+                    ThinkHomePanelColorLight(
+                        self._runtime,
+                        PANEL_OP_IND_COLOR,
+                        "panel_ind_color",
+                        "面板指示灯颜色",
+                        default_rgb=(0, 255, 0),
+                        icon="mdi:led-on",
+                    )
+                )
 
         if new_entities:
             self._async_add_entities(new_entities)
@@ -319,4 +356,101 @@ class ThinkHomeRGBWLight(ThinkHomeEntity, LightEntity):
         try:
             await self._client.async_set_rgbw_brightness(self._tid, self._route, 0)
         except ConnectionError as err:
+            raise HomeAssistantError(f"关闭 {self._attr_name} 失败：{err}") from err
+
+
+class ThinkHomePanelColorLight(ThinkHomeEntity, RestoreEntity, LightEntity):
+    """Global K8pro wall-panel backlight (0xA4) / indicator (0xA5) RGB config light."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_supported_color_modes = {ColorMode.RGB}
+    _attr_color_mode = ColorMode.RGB
+
+    def __init__(
+        self,
+        runtime: ThinkHomeRuntime,
+        op: int,
+        unique_suffix: str,
+        name: str,
+        *,
+        default_rgb: tuple[int, int, int],
+        icon: str,
+    ) -> None:
+        super().__init__(runtime, runtime.coord_id, unique_suffix, is_gateway=True)
+        self._op = op
+        self._default_rgb = default_rgb
+        self._attr_name = name
+        self._attr_icon = icon
+        self._restored_rgb: tuple[int, int, int] | None = None
+        self._last_nonzero_rgb: tuple[int, int, int] = default_rgb
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self._live_rgb() is None:
+            last = await self.async_get_last_state()
+            if last is not None:
+                rgb_attr = (last.attributes or {}).get("rgb_color")
+                if isinstance(rgb_attr, (list, tuple)) and len(rgb_attr) == 3:
+                    restored = (int(rgb_attr[0]), int(rgb_attr[1]), int(rgb_attr[2]))
+                    self._restored_rgb = restored
+                    if any(c > 0 for c in restored):
+                        self._last_nonzero_rgb = restored
+
+    def _live_rgb(self) -> tuple[int, int, int] | None:
+        pg = self._client.state.panel_global
+        return pg.bg_rgb if self._op == PANEL_OP_BG_COLOR else pg.ind_rgb
+
+    @property
+    def rgb_color(self) -> tuple[int, int, int] | None:
+        live = self._live_rgb()
+        if live is not None:
+            if any(c > 0 for c in live):
+                self._last_nonzero_rgb = live
+            return live
+        return self._restored_rgb
+
+    @property
+    def is_on(self) -> bool | None:
+        rgb = self.rgb_color
+        if rgb is None:
+            return None
+        return any(c > 0 for c in rgb)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        pg = self._client.state.panel_global
+        rgb7 = pg.bg_rgb7 if self._op == PANEL_OP_BG_COLOR else pg.ind_rgb7
+        if rgb7 is None and self._restored_rgb is not None:
+            rgb7 = panel_rgb_8to7(*self._restored_rgb)
+        return {
+            "coord_id": self._client.state.coord_id,
+            "panel_op": f"0x{self._op:02X}",
+            "rgb_7bit": list(rgb7) if rgb7 is not None else None,
+            "write_allowed": self._runtime.write_allowed,
+        }
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        if not self._runtime.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，请在集成「配置」中关闭只读模式后再操作。")
+        rgb = kwargs.get(ATTR_RGB_COLOR)
+        if rgb is not None and len(rgb) == 3:
+            target = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+        else:
+            cur = self.rgb_color
+            target = cur if (cur is not None and any(c > 0 for c in cur)) else self._last_nonzero_rgb
+        try:
+            await self._client.async_set_panel_color(self._op, target[0], target[1], target[2], wait_ack=False)
+            self._restored_rgb = target
+            if any(c > 0 for c in target):
+                self._last_nonzero_rgb = target
+        except (ConnectionError, TimeoutError, ValueError) as err:
+            raise HomeAssistantError(f"设置 {self._attr_name} 失败：{err}") from err
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        if not self._runtime.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，请在集成「配置」中关闭只读模式后再操作。")
+        try:
+            await self._client.async_set_panel_color(self._op, 0, 0, 0, wait_ack=False)
+            self._restored_rgb = (0, 0, 0)
+        except (ConnectionError, TimeoutError, ValueError) as err:
             raise HomeAssistantError(f"关闭 {self._attr_name} 失败：{err}") from err
