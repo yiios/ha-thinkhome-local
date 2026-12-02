@@ -12,6 +12,7 @@ from typing import Any
 
 from homeassistant.components.cover import (
     ATTR_POSITION,
+    ATTR_TILT_POSITION,
     CoverDeviceClass,
     CoverEntity,
     CoverEntityFeature,
@@ -90,6 +91,7 @@ class ThinkHomeCurtain(ThinkHomeEntity, RestoreEntity, CoverEntity):
         | CoverEntityFeature.CLOSE
         | CoverEntityFeature.STOP
         | CoverEntityFeature.SET_POSITION
+        | CoverEntityFeature.SET_TILT_POSITION
     )
 
     def __init__(
@@ -127,6 +129,11 @@ class ThinkHomeCurtain(ThinkHomeEntity, RestoreEntity, CoverEntity):
     def current_cover_position(self) -> int | None:
         c = self._curtain()
         return c.position if c else None
+
+    @property
+    def current_cover_tilt_position(self) -> int | None:
+        c = self._curtain()
+        return c.tilt if c else None
 
     @property
     def is_closed(self) -> bool | None:
@@ -191,3 +198,14 @@ class ThinkHomeCurtain(ThinkHomeEntity, RestoreEntity, CoverEntity):
             await self._client.async_set_curtain(self._tid, self._route, pct)
         except ConnectionError as err:
             raise HomeAssistantError(f"设置 {self._attr_name} 位置失败：{err}") from err
+
+    async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
+        self._ensure_write_allowed()
+        tilt = kwargs.get(ATTR_TILT_POSITION)
+        if tilt is None:
+            return
+        pct = max(0, min(100, int(round(float(tilt)))))
+        try:
+            await self._client.async_set_curtain_tilt(self._tid, self._route, pct)
+        except ConnectionError as err:
+            raise HomeAssistantError(f"设置 {self._attr_name} 角度失败：{err}") from err

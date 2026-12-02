@@ -1,12 +1,14 @@
-"""ThinkHome P9S Local Home Assistant integration (100% live dynamic discovery edition)."""
+"""ThinkHome P9S Local Home Assistant integration (v0.5.0 universal full-family edition)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 from .client import P9SClient
 from .const import (
@@ -16,10 +18,15 @@ from .const import (
     DEFAULT_PORT,
     DOMAIN,
     DiscoveredTerminal,
+    FAM_CURTAIN,
+    FAM_KEYPAD_10,
     PLATFORMS,
 )
+from .protocol import SEC_CFG_OP_B2
 
 _LOGGER = logging.getLogger(__name__)
+
+_SERVICES_REGISTERED_KEY = "_services_registered"
 
 
 @dataclass
@@ -36,6 +43,85 @@ class ThinkHomeRuntime:
     @property
     def write_allowed(self) -> bool:
         return not self.read_only
+
+
+def _resolve_runtime_for_tid(hass: HomeAssistant, tid: str) -> ThinkHomeRuntime:
+    entries: dict[str, Any] = hass.data.get(DOMAIN, {})
+    runtimes = [v for k, v in entries.items() if isinstance(v, ThinkHomeRuntime)]
+    if not runtimes:
+        raise HomeAssistantError("未找到运行中的 ThinkHome P9S 网关实例。")
+    tid_up = tid.replace(" ", "").replace(":", "").replace("-", "").upper()
+    for rt in runtimes:
+        if tid_up in rt.terminals:
+            return rt
+    return runtimes[0]
+
+
+def _ensure_services_registered(hass: HomeAssistant) -> None:
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if domain_data.get(_SERVICES_REGISTERED_KEY) or not hasattr(hass, "services"):
+        return
+    domain_data[_SERVICES_REGISTERED_KEY] = True
+
+    async def _handle_send_raw(call: Any) -> None:
+        d = call.data
+        tid = str(d["tid"])
+        rt = _resolve_runtime_for_tid(hass, tid)
+        if not rt.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，禁止下发原始写指令。")
+        await rt.client.async_send_raw(
+            tid,
+            int(d["family"]),
+            int(d.get("route", 1)),
+            sel=int(d.get("sel", 0x10)),
+            d18=int(d.get("d18", 0)),
+            d19=int(d.get("d19", 0)),
+            d20=int(d.get("d20", 0)),
+            d21=int(d.get("d21", 0)),
+        )
+
+    async def _handle_trigger_scene(call: Any) -> None:
+        d = call.data
+        tid = str(d["tid"])
+        rt = _resolve_runtime_for_tid(hass, tid)
+        if not rt.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，禁止触发面板场景。")
+        await rt.client.async_trigger_keypad_scene(
+            tid,
+            int(d.get("family", FAM_KEYPAD_10)),
+            int(d.get("channel", 1)),
+            int(d.get("op", 1)),
+            int(d.get("param", 0)),
+        )
+
+    async def _handle_security_arm(call: Any) -> None:
+        d = call.data
+        tid = str(d["tid"])
+        rt = _resolve_runtime_for_tid(hass, tid)
+        if not rt.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，禁止修改安防布撤防。")
+        await rt.client.async_set_security_cfg(
+            tid,
+            int(d.get("zone", 1)),
+            1 if bool(d["armed"]) else 0,
+            op=SEC_CFG_OP_B2,
+        )
+
+    async def _handle_query_device(call: Any) -> None:
+        d = call.data
+        tid = str(d["tid"])
+        rt = _resolve_runtime_for_tid(hass, tid)
+        await rt.client.async_query_device(
+            tid,
+            int(d.get("family", FAM_CURTAIN)),
+            int(d.get("route", 1)),
+            int(d.get("op", 0)),
+        )
+
+    hass.services.async_register(DOMAIN, "send_raw_command", _handle_send_raw)
+    hass.services.async_register(DOMAIN, "trigger_keypad_scene", _handle_trigger_scene)
+    hass.services.async_register(DOMAIN, "set_security_arm", _handle_security_arm)
+    hass.services.async_register(DOMAIN, "query_device", _handle_query_device)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -79,6 +165,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         read_only=read_only,
     )
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
+    _ensure_services_registered(hass)
 
     async def _on_hass_stop(_event: Event) -> None:
         await client.stop()

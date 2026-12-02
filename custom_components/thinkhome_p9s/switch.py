@@ -15,7 +15,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
-from .const import HW_TYPE_P8C, HW_TYPE_P9C
+from .const import BREAKER_HW_TYPES, HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A
 from .entity import ThinkHomeEntity
 
 
@@ -36,9 +36,10 @@ class DynamicSwitchManager:
         for tid, term in list(self._runtime.terminals.items()):
             if tid in self._created:
                 continue
-            is_p9c = term.hw_type == HW_TYPE_P9C
+            is_p9c = term.hw_type in BREAKER_HW_TYPES
             is_unknown_single_relay = (
-                term.hw_type not in (HW_TYPE_P8C, HW_TYPE_P9C)
+                term.hw_type not in BREAKER_HW_TYPES
+                and term.hw_type not in (HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A)
                 and term.switch_channels == [1]
                 and term.hw_type is not None
             )

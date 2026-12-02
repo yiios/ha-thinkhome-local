@@ -1,8 +1,9 @@
-"""Pure-Python 5A-A5 wire protocol codec & live state store for ThinkHome P9S.
+"""Pure-Python 5A-A5 universal wire protocol codec & live state store for ThinkHome P9S (v0.5.0).
 
 Zero Home Assistant dependencies — can be imported and tested standalone.
-Implements the firmware-verified (0x080137E0 / 0x0800F344 / 0x08007378 / 0x08025F50 / 0x0801B054)
-and live-verified (2026-11-21) ThinkHome P9S TCP 3030 & UDP 1011 protocols.
+Implements the firmware-verified (0x080137E0 / 0x0800F344 / 0x08007378 / 0x08025F50 /
+0x080258D4 / 0x08026D48 / 0x08026B38 / 0x0801B054) and live-verified ThinkHome P9S
+TCP 3030 & UDP 1011 protocols across all 12+ device families plus universal raw passthrough.
 """
 from __future__ import annotations
 
@@ -15,21 +16,45 @@ from .const import (
     CURTAIN_VAL_OPEN,
     CURTAIN_VAL_STOP,
     DiscoveredTerminal,
+    FAM_AC,
+    FAM_CURTAIN,
+    FAM_CURTAIN_GRP,
+    FAM_DIMMER,
+    FAM_ENV_SENSOR,
+    FAM_F1F2,
+    FAM_FLOOR_HEAT,
+    FAM_FRESH_AIR,
+    FAM_KEYPAD_10,
+    FAM_KEYPAD_15,
+    FAM_METER,
+    FAM_MUSIC,
+    FAM_PANEL_SYNC,
+    FAM_RGBW,
+    FAM_SECURITY,
+    FAM_SWITCH,
     HW_TYPE_P9S,
 )
 
 H5 = b"\x5a\xa5"
 T5 = b"\x5b\xb5"
 
-# P9X-KT (central AC, family 0x15) CMD 0x10 wire ops (firmware adds +0x10 -> 0x20..0x60)
+# Family 0x12 (Dimmer / CCT / DALI) CMD 0x10 ops
+DIM_OP_BRIGHTNESS = 0x00
+DIM_OP_CCT = 0xA4
+DIM_OP_MODE = 0xA8
+DIM_OP_AUX_BRI = 0xAD
+DIM_OP_AUX_CCT = 0xAC
+
+# Family 0x15 (P9X-KT central AC) CMD 0x10 wire ops (firmware adds +0x10 -> 0x20..0x60)
 AC_OP_POWER = 0x10
 AC_OP_MODE = 0x20
 AC_OP_FAN = 0x30
 AC_OP_TARGET_TEMP = 0x40
 AC_OP_WIND_DIR = 0x50
+AC_OP_ROOM_TEMP = 0x60
 
-# P9X-DN (floor heating, family 0x16) CMD 0x10 wire ops (firmware adds -0x70 -> 0x94..0xA0)
-FLOOR_OP_POWER = 0x04
+# Family 0x16 (P9X-DN floor heating) CMD 0x10 wire ops (firmware adds -0x70 -> 0x94..0xA0)
+FLOOR_OP_POWER = 0x04  # wire inverted: 0=ON, 1=OFF
 FLOOR_OP_MODE = 0x05
 FLOOR_OP_TARGET_TEMP = 0x06
 FLOOR_OP_AUX = 0x07
@@ -37,10 +62,54 @@ FLOOR_OP_ROOM_TEMP = 0x08
 FLOOR_OP_VALVE = 0x09
 FLOOR_OP_PANEL_LOCK = 0x10
 
-# P9X-CL (Dooya curtain, family 0x21) CMD 0x10 wire ops (firmware adds +0x05 -> 0x15/0x25/0x95)
+# Family 0x17 (P9X-XF central fresh air / ERV) CMD 0x10 wire ops (DATA[19])
+FA_OP_POWER = 0x10
+FA_OP_MODE = 0x20
+FA_OP_FAN = 0x30
+FA_OP_BYPASS = 0x31
+FA_OP_AUX_HEAT = 0x32
+FA_OP_TARGET_HUM = 0x46
+FA_OP_PM25 = 0x50
+FA_OP_CO2 = 0x58
+FA_OP_ROOM_TEMP = 0x60
+FA_OP_TARGET_TEMP = 0x66
+FA_OP_HUMIDITY = 0x70
+FA_OP_FILTER_RESET = 0x74
+FA_OP_PANEL_LOCK = 0x90
+
+# Family 0x18 (P9X-YY background music) CMD 0x10 wire ops (DATA[20])
+MUS_OP_POWER = 0x10
+MUS_OP_SOURCE = 0x20
+MUS_OP_VOLUME = 0x30
+MUS_OP_TRANSPORT = 0x31  # 1=play, 2=pause, 3=stop, 4=prev, 5=next
+MUS_OP_PLAY_MODE = 0x36
+MUS_OP_MUTE = 0x38
+MUS_OP_PLAY_STATE = 0x50
+
+# Family 0x19 (RGBW color light, FUN_080258d4) CMD 0x10 wire ops (DATA[18])
+RGBW_OP_RGB = 0x00         # 3B RGB at DATA[19..21]
+RGBW_OP_TWO_BYTE = 0x02    # 2B CCT/value at DATA[20..21] (sel=0x10 verified!)
+RGBW_OP_BRIGHTNESS = 0x03  # 1B white/brightness at DATA[21]
+RGBW_OP_MODE = 0x20        # 1B mode at DATA[21]
+RGBW_OP_CCT = 0xA0         # RX compat
+
+# Family 0x21 / 0x22 (P9X-CL motorized curtains / groups) CMD 0x10 wire ops
 CURTAIN_OP_POSITION = 0x10
 CURTAIN_OP_TILT = 0x20
-CURTAIN_OP_QUERY = 0x90
+CURTAIN_OP_QUERY = 0x90    # 7B RS-485 route status probe (FUN_08027214)
+CURTAIN_GRP_OP_POS = 0x10
+CURTAIN_GRP_OP_MODE = 0x40
+CURTAIN_GRP_OP_CALIB = 0xA0
+
+# Family 0x31 (Security / binary sensors)
+SEC_OP_STATE = 0x00
+SEC_OP_BATTERY = 0x10
+SEC_OP_ARM = 0x20
+# Firmware verified (cmd10_e1_handler L12565 + FUN_08026d48):
+# Security writes MUST use sel=0x0F (24B DATA, op+0x10 -> 0xB2); sel=0x10 is no-op!
+SEC_CFG_OP_B2 = 0xA2
+
+_STATE_SUBCMDS = frozenset({0x11, 0x20, 0x21, 0x81})
 
 
 def checksum_5a(cmd: int, data: bytes = b"") -> int:
@@ -63,6 +132,13 @@ def build_5a(seq: int, cmd: int, data: bytes = b"") -> bytes:
     )
 
 
+def _parse_tid(tid_hex: str) -> bytes:
+    tid = bytes.fromhex(tid_hex.replace(" ", "").replace(":", "").replace("-", ""))
+    if len(tid) != 8:
+        raise ValueError(f"terminal ID must be 8 bytes, got {len(tid)}")
+    return tid
+
+
 def build_cmd02_challenge(
     seq: int = 1,
     challenge: bytes = b"\x01\x02\x03\x04\x05\x06",
@@ -80,9 +156,7 @@ def build_cmd05_login_ok(seq: int = 2) -> bytes:
 
 def build_cmd0a_bind(tid_hex: str, seq: int = 3, *, online: bool = True) -> bytes:
     """CMD 0x0A: Bind/activate terminal in RAM table 0x200076AD (present=1)."""
-    tid = bytes.fromhex(tid_hex.replace(" ", ""))
-    if len(tid) != 8:
-        raise ValueError(f"terminal ID must be 8 bytes, got {len(tid)}")
+    tid = _parse_tid(tid_hex)
     return build_5a(seq, 0x0A, tid + b"\x00\x00" + (b"\x01" if online else b"\x00"))
 
 
@@ -97,16 +171,32 @@ def build_cmdfe_discovery(
     enable: bool = True,
     seq: int = 4,
 ) -> bytes:
-    """CMD 0xFE with host coord_id: toggles RAM *0x200001C6 (0x11=open, 0x10=close).
-
-    Live-verified 2026-11-21: when enabled before/around CMD 0x05(0x01), P9S emits
-    CMD 0x09 containing every online RS-485 sub-device's 8-byte terminal ID.
-    """
-    cid = bytes.fromhex(coord_id_hex.replace(" ", ""))
-    if len(cid) != 8:
-        raise ValueError(f"coord_id must be 8 bytes, got {len(cid)}")
+    """CMD 0xFE with host coord_id: toggles RAM *0x200001C6 (0x11=open, 0x10=close)."""
+    cid = _parse_tid(coord_id_hex)
     code = b"\x11" if enable else b"\x10"
     return build_5a(seq, 0xFE, cid + b"\x00\x00\x00" + code)
+
+
+def build_cmd10_raw(
+    seq: int,
+    tid_hex: str,
+    sel: int,
+    family: int,
+    route: int,
+    d18: int = 0,
+    d19: int = 0,
+    d20: int = 0,
+    d21: int = 0,
+) -> bytes:
+    """Universal 22-byte DATA CMD 0x10 builder for any P9S family/selector."""
+    tid = _parse_tid(tid_hex)
+    data = (
+        b"\x00"
+        + tid
+        + b"\x00\x00\x00\x00"
+        + bytes((sel & 0xFF, family & 0xFF, 0x00, 0x00, route & 0xFF, d18 & 0xFF, d19 & 0xFF, d20 & 0xFF, d21 & 0xFF))
+    )
+    return build_5a(seq, 0x10, data)
 
 
 def build_cmd10_single_power(
@@ -115,24 +205,32 @@ def build_cmd10_single_power(
     channel: int,
     on: bool,
 ) -> bytes:
-    """CMD 0x10: Single-power ON/OFF for P8C (CH1..8) and P9C (CH1).
+    """CMD 0x10: Single-power ON/OFF for P8C/P9C/relay modules (family 0x11, CH 1..64)."""
+    if not (1 <= channel <= 64):
+        raise ValueError(f"channel must be 1..64, got {channel}")
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_SWITCH, channel, 0, 0, 0xF0, 0xFF if on else 0x00)
 
-    Firmware single_power_rs485_builder (0x08025F50) strictly requires
-    DATA[21] == 0xFF (ON) or 0x00 (OFF); 0x01 is rejected!
-    """
-    tid = bytes.fromhex(tid_hex.replace(" ", ""))
-    if len(tid) != 8:
-        raise ValueError(f"terminal ID must be 8 bytes, got {len(tid)}")
-    if not (1 <= channel <= 8):
-        raise ValueError(f"channel must be 1..8, got {channel}")
-    state_byte = 0xFF if on else 0x00
-    data = (
-        b"\x00"
-        + tid
-        + b"\x00\x00\x00\x00\x10\x11\x00\x00"
-        + bytes((channel, 0x00, 0x00, 0xF0, state_byte))
-    )
-    return build_5a(seq, 0x10, data)
+
+def build_cmd10_dimmer(
+    seq: int,
+    tid_hex: str,
+    channel: int,
+    op: int,
+    value: int,
+) -> bytes:
+    """CMD 0x10: Dimmer / CCT / DALI control (family 0x12, CH 1..64)."""
+    if not (1 <= channel <= 64):
+        raise ValueError(f"dimmer channel must be 1..64, got {channel}")
+    if op in (DIM_OP_CCT, DIM_OP_AUX_CCT):
+        tid = _parse_tid(tid_hex)
+        data = (
+            b"\x00"
+            + tid
+            + b"\x00\x00\x00\x00\x10\x12\x00\x00"
+            + bytes((channel, 0x00, 0x00, op & 0xFF, (value >> 8) & 0xFF, value & 0xFF))
+        )
+        return build_5a(seq, 0x10, data)
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_DIMMER, channel, 0, 0, op, value)
 
 
 def build_cmd10_ac(
@@ -142,28 +240,10 @@ def build_cmd10_ac(
     op: int,
     value: int,
 ) -> bytes:
-    """CMD 0x10: P9X-KT Daikin central AC control (family 0x15).
-
-    Firmware frame_5a_parser case 0x15 (0x08013FDA) -> multi_channel_rs485_builder
-    (0x08019864, param_2=0x65) adds +0x10 to DATA[20] (`op`) and builds RS-485
-    `28 06 00 80 00 01 <route> ...`:
-      - op=0x10 (power):       value=0 (OFF) / 1 (ON)
-      - op=0x20 (mode):        value=1 (heat) / 2 (cool) / 3 (fan_only) / 4 (auto) / 6 (dry)
-      - op=0x30 (fan_speed):   value=0 (auto) / 1..5 (low..high)
-      - op=0x40 (target_temp): value=16..32 (integer °C; firmware multiplies by 10)
-    """
-    tid = bytes.fromhex(tid_hex.replace(" ", ""))
-    if len(tid) != 8:
-        raise ValueError(f"terminal ID must be 8 bytes, got {len(tid)}")
+    """CMD 0x10: P9X-KT central AC / VRF control (family 0x15)."""
     if not (1 <= route <= 64):
         raise ValueError(f"AC route must be 1..64, got {route}")
-    data = (
-        b"\x00"
-        + tid
-        + b"\x00\x00\x00\x00\x10\x15\x00\x00"
-        + bytes((route, 0x00, 0x00, op & 0xFF, value & 0xFF))
-    )
-    return build_5a(seq, 0x10, data)
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_AC, route, 0, 0, op, value)
 
 
 def build_cmd10_floor_heat(
@@ -173,33 +253,66 @@ def build_cmd10_floor_heat(
     op: int,
     value: int,
 ) -> bytes:
-    """CMD 0x10: P9X-DN HaiLin central floor heating control (family 0x16).
-
-    Firmware frame_5a_parser case 0x16 (0x08013FF2) -> multi_channel_rs485_builder
-    (0x08019AC4, param_2=0x66) adds -0x70 to DATA[19] (`op`) and passes 2-byte
-    big-endian DATA[20..21] (`value`) to RS-485 `29 06 00 81 00 01 <route> ...`:
-      - op=0x04 (power, inverted on P9S wire!):
-          value=0 (ON  -> RS-485 01 02 02 01) / value=1 (OFF -> RS-485 01 02 02 00)
-          Verified via firmware 0x08019864 (L26561), K8pro linkage 0x08019618 (L26283),
-          and RX parser 0x0801B054 (L31930) + live HaiLin wall thermostat confirmation.
-      - op=0x05 (mode):        value=0..3
-      - op=0x06 (target_temp): value=int(round(temp_c * 10)), e.g. 22.5°C -> 225 (0x00E1)
-      - op=0x10 (panel_lock):  value=0..2
-    """
-    tid = bytes.fromhex(tid_hex.replace(" ", ""))
-    if len(tid) != 8:
-        raise ValueError(f"terminal ID must be 8 bytes, got {len(tid)}")
+    """CMD 0x10: P9X-DN central floor heating control (family 0x16, op=0x04 wire-inverted)."""
     if not (1 <= route <= 64):
         raise ValueError(f"floor heat route must be 1..64, got {route}")
     if not (0 <= value <= 0xFFFF):
         raise ValueError(f"floor heat value must be 0..65535, got {value}")
-    data = (
-        b"\x00"
-        + tid
-        + b"\x00\x00\x00\x00\x10\x16\x00\x00"
-        + bytes((route, 0x00, op & 0xFF, (value >> 8) & 0xFF, value & 0xFF))
+    return build_cmd10_raw(
+        seq, tid_hex, 0x10, FAM_FLOOR_HEAT, route, 0, op, (value >> 8) & 0xFF, value & 0xFF
     )
-    return build_5a(seq, 0x10, data)
+
+
+def build_cmd10_fresh_air(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    op: int,
+    value: int,
+) -> bytes:
+    """CMD 0x10: P9X-XF central fresh air / ERV control (family 0x17)."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"fresh air route must be 1..64, got {route}")
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_FRESH_AIR, route, 0, op, 0, value)
+
+
+def build_cmd10_music(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    op: int,
+    value: int,
+) -> bytes:
+    """CMD 0x10: P9X-YY multi-zone background music control (family 0x18)."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"music route must be 1..64, got {route}")
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_MUSIC, route, 0, 0, op, value)
+
+
+def build_cmd10_rgbw(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    op: int,
+    b0: int = 0,
+    b1: int = 0,
+    b2: int = 0,
+) -> bytes:
+    """CMD 0x10: RGBW color light control (family 0x19, FUN_080258d4).
+
+    - op=0x00: 3B RGB at DATA[19..21] = (r, g, b)
+    - op=0x02: 2B CCT/value at DATA[20..21] = (0, hi, lo)
+    - op=0x03: 1B brightness at DATA[21] = (0, 0, bri)
+    - op=0x20: 1B mode at DATA[21] = (0, 0, mode)
+    """
+    if not (1 <= route <= 64):
+        raise ValueError(f"RGBW route must be 1..64, got {route}")
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_RGBW, route, op, b0, b1, b2)
+
+
+def build_cmd10_f1_lock(seq: int, tid_hex: str, *, unlock: bool) -> bytes:
+    """CMD 0x10: Smart door lock control via sel=0x0F, family=0x91, d18=0xD1."""
+    return build_cmd10_raw(seq, tid_hex, 0x0F, FAM_F1F2, 1, 0xD1, 0, 0, 1 if unlock else 0)
 
 
 def build_cmd10_curtain(
@@ -210,37 +323,108 @@ def build_cmd10_curtain(
     *,
     op: int = CURTAIN_OP_POSITION,
 ) -> bytes:
-    """CMD 0x10: P9X-CL Dooya motorized curtain control (family 0x21).
-
-    Firmware frame_5a_parser bVar1==0x21 (0x08013DE4) -> FUN_08027214 (0x08027214)
-    & 0x08009480 (L7310-7320) adds +0x05 to DATA[20] (`op`) and builds RS-485
-    `65 06 00 84 00 01 <route> ...`:
-      - op=0x10 (position/action, RS-485 03 02 01 <val>):
-          value=0..100 (target open %), 0xF2 (open), 0xF1 (stop), 0xF0 (close)
-      - op=0x20 (tilt/angle, RS-485 03 02 02 <val>): value=0..100
-      - op=0x90 (7-byte route probe, RS-485 65 06 00 84 00 01 <route>): value=0
-    """
-    tid = bytes.fromhex(tid_hex.replace(" ", ""))
-    if len(tid) != 8:
-        raise ValueError(f"terminal ID must be 8 bytes, got {len(tid)}")
+    """CMD 0x10: P9X-CL motorized curtain / blind control (family 0x21)."""
     if not (1 <= route <= 64):
         raise ValueError(f"curtain route must be 1..64, got {route}")
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_CURTAIN, route, 0, 0, op, value)
+
+
+def build_cmd10_curtain_group(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    op: int,
+    value: int,
+) -> bytes:
+    """CMD 0x10: Curtain/window group variant (family 0x22, FUN_080187d0)."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"curtain group route must be 1..64, got {route}")
+    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_CURTAIN_GRP, route, 0, 0, op, value)
+
+
+def build_cmd10_security_cfg(
+    seq: int,
+    tid_hex: str,
+    zone: int,
+    op: int = SEC_CFG_OP_B2,
+    val16: int = 1,
+) -> bytes:
+    """CMD 0x10: Security config/arm write (family 0x31, sel=0x0F, 24-byte DATA, FUN_08026d48).
+
+    Firmware verified: sel=0x10 is a no-op in cmd10_generic_handler (L12258);
+    real writes MUST use sel=0x0F with 24-byte DATA (DATA[21]=op, DATA[22..23]=u16BE).
+    """
+    if not (1 <= zone <= 64):
+        raise ValueError(f"security zone must be 1..64, got {zone}")
+    tid = _parse_tid(tid_hex)
     data = (
         b"\x00"
         + tid
-        + b"\x00\x00\x00\x00\x10\x21\x00\x00"
-        + bytes((route, 0x00, 0x00, op & 0xFF, value & 0xFF))
+        + b"\x00\x00\x00\x00\x0f\x31\x00\x00"
+        + bytes((zone, 0x00, 0x00, 0x00, op & 0xFF, (val16 >> 8) & 0xFF, val16 & 0xFF))
     )
     return build_5a(seq, 0x10, data)
 
 
-def parse_udp1011_beacon(payload: bytes) -> dict[str, str] | None:
-    """Parse P9S 20-byte UDP 1011 discovery broadcast.
+def build_cmd10_keypad_scene(
+    seq: int,
+    tid_hex: str,
+    family: int,
+    channel: int,
+    op: int = 0x01,
+    param: int = 0x00,
+) -> bytes:
+    """CMD 0x10: 10ch/15ch keypad/scene trigger (family 0x41/0x51, FUN_08026b38).
 
-    Live-verified capture format:
-      61 16 00 0d 01 <ip[4]> <coord_id[8]> <ck> 71 17
-    Also accepts ASCII-hex encoded variant if emitted by newer firmware.
+    Firmware verified (frame_5a_parser L20356 & L20386): DATA[20]=param, DATA[21]=op (0x01|0x02).
     """
+    if family not in (FAM_KEYPAD_10, FAM_KEYPAD_15):
+        raise ValueError(f"keypad scene family must be 0x41 or 0x51, got 0x{family:02X}")
+    if not (1 <= channel <= 64):
+        raise ValueError(f"keypad channel must be 1..64, got {channel}")
+    return build_cmd10_raw(seq, tid_hex, 0x10, family, channel, 0, 0, param, op)
+
+
+def build_cmd10_query(
+    seq: int,
+    tid_hex: str,
+    family: int,
+    route: int = 1,
+    op: int = 0,
+) -> bytes:
+    """CMD 0x10: Active read-only status query for silent slaves.
+
+    - 0x21 curtain: sel=0x10, op=0x90 (7-byte RS-485 probe)
+    - 0x22 curtain group: sel=0x20, d20=op
+    - 0x39 meter / 0x62 panel sync: sel=0x20, d18=op
+    """
+    if not (1 <= route <= 64):
+        raise ValueError(f"query route must be 1..64, got {route}")
+    if family == FAM_CURTAIN:
+        return build_cmd10_curtain(seq, tid_hex, route, 0, op=CURTAIN_OP_QUERY)
+    if family == FAM_CURTAIN_GRP:
+        return build_cmd10_raw(seq, tid_hex, 0x20, family, route, 0, 0, op, 0)
+    if family in (FAM_METER, FAM_PANEL_SYNC):
+        return build_cmd10_raw(seq, tid_hex, 0x20, family, route, op, 0, 0, 0)
+    raise ValueError(f"active query not supported for family 0x{family:02X}")
+
+
+def decode_music_track_title(attr: bytes) -> str | None:
+    """Decode variable-length 0x18 song title frame (frame_5a_builder_dispatch L14494)."""
+    if len(attr) < 5 or attr[1] == 0x00 or attr[2] == 0x35:
+        return None
+    tlen = min(attr[3], len(attr) - 4)
+    if tlen <= 0:
+        return None
+    raw = attr[4 : 4 + tlen].rstrip(b"\x00")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
+def parse_udp1011_beacon(payload: bytes) -> dict[str, str] | None:
+    """Parse P9S 20-byte UDP 1011 discovery broadcast."""
     raw = payload
     if len(raw) >= 40 and raw.startswith(b"6116000d01"):
         try:
@@ -314,6 +498,9 @@ class PowerMeterState:
     current_a: float | None = None
     power_w: float | None = None
     energy_raw: int | None = None
+    power_factor: float | None = None
+    temp_c: float | None = None
+    freq_hz: float | None = None
     overcurrent_limit_a: int | None = None
     undervoltage_limit_v: int | None = None
     overvoltage_limit_v: int | None = None
@@ -325,6 +512,30 @@ class EnvSensorState:
     temp_c: float | None = None
     humidity_pct: float | None = None
     illuminance_lux: int | None = None
+    pm25: int | None = None
+    co2: int | None = None
+    voc: int | None = None
+    hcho: int | None = None
+    pm10: int | None = None
+
+
+@dataclass
+class DimmerState:
+    on: bool | None = None
+    brightness: int | None = None  # 0..100
+    cct_kelvin: int | None = None  # 2700..6500
+    mode: int | None = None
+
+
+@dataclass
+class RGBWState:
+    on: bool | None = None
+    r: int = 255
+    g: int = 255
+    b: int = 255
+    brightness: int | None = None  # 0..100
+    cct_kelvin: int | None = None
+    mode: int | None = None
 
 
 @dataclass
@@ -333,10 +544,39 @@ class ClimateZoneState:
     power_on: bool | None = None
     mode: int | None = None
     fan_speed: int | None = None
+    wind_dir: int | None = None
     target_temp_c: float | None = None
     room_temp_c: float | None = None
     valve_on: bool | None = None
     panel_lock: int | None = None
+
+
+@dataclass
+class FreshAirState:
+    online: bool | None = None
+    power_on: bool | None = None
+    mode: int | None = None
+    fan_speed: int | None = None
+    bypass: int | None = None
+    aux_heat: bool | None = None
+    target_temp_c: float | None = None
+    target_hum: int | None = None
+    pm25: int | None = None
+    co2: int | None = None
+    room_temp_c: float | None = None
+    humidity_pct: int | None = None
+    panel_lock: int | None = None
+
+
+@dataclass
+class MusicZoneState:
+    power_on: bool | None = None
+    playing: bool | None = None
+    muted: bool | None = None
+    volume: int | None = None  # 0..100
+    source: int | None = None
+    play_mode: int | None = None
+    track_title: str | None = None
 
 
 @dataclass
@@ -346,6 +586,25 @@ class CurtainState:
     tilt: int | None = None
     moving: bool | None = None
     raw_action: int | None = None
+
+
+@dataclass
+class SecurityZoneState:
+    triggered: bool | None = None
+    armed: bool | None = None
+    battery_pct: int | None = None
+
+
+@dataclass
+class F1LockState:
+    locked: bool = True
+
+
+@dataclass
+class RawDeviceState:
+    family: int
+    route: int
+    last_attr: bytes = b""
 
 
 @dataclass
@@ -361,21 +620,21 @@ class P9SStateStore:
     rx_frame_count: int = 0
     rx_cmd90_count: int = 0
     heartbeat_count: int = 0
-    # tid -> {"hw_type": "0x000B", "hw_type_int": 11, "version": "1.7.8", "physical_num": 1}
     bound_terminals: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # tid -> DiscoveredTerminal (populated from CMD 0x09 + CMD 0x07 sub5 + CMD 0x90)
     discovered_terminals: dict[str, DiscoveredTerminal] = field(default_factory=dict)
-    # (tid, channel) -> bool
     switches: dict[tuple[str, int], bool] = field(default_factory=dict)
-    # tid -> PowerMeterState
+    dimmers: dict[tuple[str, int], DimmerState] = field(default_factory=dict)
+    rgbws: dict[tuple[str, int], RGBWState] = field(default_factory=dict)
     power_meters: dict[str, PowerMeterState] = field(default_factory=dict)
-    # tid -> EnvSensorState
     env_sensors: dict[str, EnvSensorState] = field(default_factory=dict)
-    # (tid, route) -> ClimateZoneState
     ac_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     floor_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
-    # (tid, route) -> CurtainState
+    fresh_airs: dict[tuple[str, int], FreshAirState] = field(default_factory=dict)
+    music_zones: dict[tuple[str, int], MusicZoneState] = field(default_factory=dict)
     curtains: dict[tuple[str, int], CurtainState] = field(default_factory=dict)
+    security_zones: dict[tuple[str, int], SecurityZoneState] = field(default_factory=dict)
+    f1_locks: dict[tuple[str, int], F1LockState] = field(default_factory=dict)
+    raw_devices: dict[tuple[str, int, int], RawDeviceState] = field(default_factory=dict)
 
     def _ensure_discovered(self, tid: str) -> DiscoveredTerminal:
         tid_up = tid.upper()
@@ -460,8 +719,8 @@ class P9SStateStore:
         route = body[2]
         attr = body[3:]
 
-        # 1. Switch / relay status: family 0x11, sub_cmd 0x11 (immediate ack) or 0x81 (RS-485 poll)
-        if sub_cmd in (0x11, 0x81) and family == 0x11 and len(attr) >= 4:
+        # 1. Switch / relay status: family 0x11
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_SWITCH and len(attr) >= 4:
             is_on = attr[3] != 0
             self.switches[(tid, route)] = is_on
             if route not in term.switch_channels:
@@ -479,8 +738,35 @@ class P9SStateStore:
             )
             return events
 
-        # 2. P9C electrical telemetry: family 0x39
-        if sub_cmd == 0x81 and family == 0x39 and len(attr) >= 5:
+        # 2. Dimmer / CCT / DALI light: family 0x12
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_DIMMER and len(attr) >= 4:
+            is_new = (tid, route) not in self.dimmers
+            dm = self.dimmers.setdefault((tid, route), DimmerState())
+            if route not in term.dimmer_channels:
+                term.dimmer_channels.append(route)
+            op = attr[2]
+            val = attr[3]
+            if op in (DIM_OP_BRIGHTNESS, 0x01, 0x10, DIM_OP_AUX_BRI):
+                if val == 0xFF:
+                    dm.on = True
+                    if not dm.brightness:
+                        dm.brightness = 100
+                else:
+                    lv = min(100, val)
+                    dm.brightness = lv
+                    dm.on = lv > 0
+            elif op in (DIM_OP_CCT, DIM_OP_AUX_CCT, 0xA0) and len(attr) >= 5:
+                val = (attr[3] << 8) | attr[4]
+                dm.cct_kelvin = val
+            elif op == DIM_OP_MODE:
+                dm.mode = val
+            else:
+                dm.on = val != 0
+            events.append({"type": "dimmer", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
+            return events
+
+        # 3. Electrical telemetry & thresholds: family 0x39 + 0x1F 0x91 D2
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_METER and len(attr) >= 5:
             meter = self.power_meters.setdefault(tid, PowerMeterState())
             metric = attr[0]
             val16 = (attr[3] << 8) | attr[4]
@@ -496,9 +782,21 @@ class P9SStateStore:
             elif metric == 0x02:
                 meter.energy_raw = (attr[1] << 24) | (attr[2] << 16) | (attr[3] << 8) | attr[4]
                 events.append({"type": "power_meter", "tid": tid, "metric": "energy_raw", "value": meter.energy_raw})
+            elif metric == 0x05:
+                meter.power_factor = round(val16 / 100.0, 2)
+                events.append({"type": "power_meter", "tid": tid, "metric": "power_factor", "value": meter.power_factor})
+            elif metric == 0x06:
+                t = round(val16 / 100.0, 2)
+                if attr[1] == 0x01:
+                    t = -t
+                meter.temp_c = t
+                events.append({"type": "power_meter", "tid": tid, "metric": "temp_c", "value": meter.temp_c})
+            elif metric == 0x08:
+                meter.freq_hz = round(val16 / 100.0, 2)
+                events.append({"type": "power_meter", "tid": tid, "metric": "freq_hz", "value": meter.freq_hz})
             return events
 
-        if sub_cmd == 0x1F and family == 0x39 and len(attr) >= 5:
+        if sub_cmd == 0x1F and family == FAM_METER and len(attr) >= 5:
             meter = self.power_meters.setdefault(tid, PowerMeterState())
             metric = attr[0]
             val16 = (attr[3] << 8) | attr[4]
@@ -511,33 +809,51 @@ class P9SStateStore:
             events.append({"type": "power_meter_cfg", "tid": tid})
             return events
 
-        if sub_cmd == 0x1F and family == 0x91 and len(attr) >= 5 and attr[0] == 0xD2:
+        if sub_cmd == 0x1F and family == FAM_F1F2 and len(attr) >= 5 and attr[0] == 0xD2:
             meter = self.power_meters.setdefault(tid, PowerMeterState())
             meter.power_limit_w = (attr[3] << 8) | attr[4]
             events.append({"type": "power_meter_cfg", "tid": tid})
             return events
 
-        # 3. K8pro environmental sensors: family 0x32
-        if sub_cmd == 0x81 and family == 0x32 and len(attr) >= 4:
+        # 4. Multi-metric environmental sensors (K8pro / Air Quality): family 0x32
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_ENV_SENSOR and len(attr) >= 4:
             env = self.env_sensors.setdefault(tid, EnvSensorState())
+            dec = round(attr[1] + attr[2] / 100.0, 2)
+            dec100 = attr[1] * 100 + attr[2]
             if route == 2:
-                env.temp_c = round(attr[1] + attr[2] / 100.0, 2)
+                if attr[0] & 0x01:
+                    dec = -dec
+                env.temp_c = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "temp_c", "value": env.temp_c})
             elif route == 3:
-                env.humidity_pct = round(attr[1] + attr[2] / 100.0, 2)
+                env.humidity_pct = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "humidity_pct", "value": env.humidity_pct})
             elif route == 4:
-                env.illuminance_lux = (attr[1] << 8) | attr[2]
-                events.append(
-                    {"type": "env_sensor", "tid": tid, "metric": "illuminance_lux", "value": env.illuminance_lux}
-                )
+                # Firmware frame_5a_builder_dispatch L14441-14459 (LAB_0800f86a):
+                # route 4 (lux) packs attr[1] = val // 100, attr[2] = val % 100.
+                env.illuminance_lux = dec100
+                events.append({"type": "env_sensor", "tid": tid, "metric": "illuminance_lux", "value": env.illuminance_lux})
+            elif route == 5:
+                env.pm25 = dec100
+                events.append({"type": "env_sensor", "tid": tid, "metric": "pm25", "value": env.pm25})
+            elif route == 6:
+                env.co2 = dec100
+                events.append({"type": "env_sensor", "tid": tid, "metric": "co2", "value": env.co2})
+            elif route == 7:
+                env.voc = attr[1] if (attr[2] == 0 and attr[1] > 0) else dec100
+                events.append({"type": "env_sensor", "tid": tid, "metric": "voc", "value": env.voc})
+            elif route == 8:
+                env.hcho = dec100
+                events.append({"type": "env_sensor", "tid": tid, "metric": "hcho", "value": env.hcho})
+            elif route == 9:
+                env.pm10 = dec100
+                events.append({"type": "env_sensor", "tid": tid, "metric": "pm10", "value": env.pm10})
             return events
 
-        # 4. P9X-KT Daikin AC multi-zone telemetry: family 0x15 (sub_cmd 0x11 ack or 0x81 poll)
-        if sub_cmd in (0x11, 0x81) and family == 0x15 and len(attr) >= 4:
+        # 5. Central AC / VRF: family 0x15
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_AC and len(attr) >= 4:
             is_new_route = (tid, route) not in self.ac_zones
             zone = self.ac_zones.setdefault((tid, route), ClimateZoneState())
-            term = self._ensure_discovered(tid)
             if route not in term.ac_routes:
                 term.ac_routes.append(route)
             op, val = attr[2], attr[3]
@@ -551,29 +867,24 @@ class P9SStateStore:
                 zone.fan_speed = val
             elif op == AC_OP_TARGET_TEMP:
                 zone.target_temp_c = float(val)
-            elif op == 0x60:
+            elif op == AC_OP_WIND_DIR:
+                zone.wind_dir = val
+            elif op == AC_OP_ROOM_TEMP:
                 zone.room_temp_c = float(val)
             else:
                 return events
-            events.append(
-                {"type": "ac_zone", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new_route}
-            )
+            events.append({"type": "ac_zone", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new_route})
             return events
 
-        # 5. P9X-DN floor heating telemetry (firmware FUN_0801B054 case 0x81 +
-        #    class_key_to_model 0x66 + frame_5a_builder_dispatch 0x0800F344):
-        #    family=0x16, attr = [0x00, op, val_hi, val_lo]
-        if sub_cmd in (0x11, 0x81) and family == 0x16 and len(attr) >= 4:
+        # 6. Central floor heating: family 0x16 (op=0x04 wire polarity inverted: 0=ON, 1=OFF)
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_FLOOR_HEAT and len(attr) >= 4:
             is_new_route = (tid, route) not in self.floor_zones
             zone = self.floor_zones.setdefault((tid, route), ClimateZoneState())
-            term = self._ensure_discovered(tid)
             if route not in term.floor_routes:
                 term.floor_routes.append(route)
             op = attr[1]
             val16 = (attr[2] << 8) | attr[3]
             if op == FLOOR_OP_POWER:
-                # Firmware verified (0x08019864 L26561, 0x08019618 L26283, 0x0801B054 L31930):
-                # P9X-DN op=0x04 wire polarity is inverted: 0 <-> RS-485 01 (ON), 1 <-> RS-485 00 (OFF).
                 zone.power_on = (val16 & 0xFF) == 0
             elif op == FLOOR_OP_MODE:
                 zone.mode = val16 & 0xFF
@@ -588,25 +899,103 @@ class P9SStateStore:
             else:
                 return events
             events.append(
-                {
-                    "type": "floor_zone",
-                    "tid": tid,
-                    "route": route,
-                    "op": op,
-                    "val": val16,
-                    "is_new": is_new_route,
-                }
+                {"type": "floor_zone", "tid": tid, "route": route, "op": op, "val": val16, "is_new": is_new_route}
             )
             return events
 
-        # 6. P9X-CL Dooya curtain telemetry (firmware func_0x08016790 +
-        #    class_key_to_model 0x71 + frame_5a_builder_dispatch 0x0800F344):
-        #    family=0x21, attr = [0x00, 0x00, op, val]
-        #    Verified 2026-11-22: 0xF2=open, 0xF1=stop/idle, 0xF0=close, 0..100=exact %.
-        if sub_cmd in (0x11, 0x81) and family == 0x21 and len(attr) >= 4:
+        # 7. Central fresh air / ERV: family 0x17
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_FRESH_AIR and len(attr) >= 4:
+            is_new = (tid, route) not in self.fresh_airs
+            fa = self.fresh_airs.setdefault((tid, route), FreshAirState())
+            if route not in term.fresh_air_routes:
+                term.fresh_air_routes.append(route)
+            op = attr[1]
+            val16 = (attr[2] << 8) | attr[3]
+            val8 = val16 & 0xFF
+            if op == 0x01:
+                fa.online = val8 != 0
+            elif op == FA_OP_POWER:
+                fa.power_on = val8 != 0
+            elif op == FA_OP_MODE:
+                fa.mode = val8
+            elif op == FA_OP_FAN:
+                fa.fan_speed = val8
+            elif op == FA_OP_BYPASS:
+                fa.bypass = val8
+            elif op == FA_OP_AUX_HEAT:
+                fa.aux_heat = val8 != 0
+            elif op == FA_OP_TARGET_HUM:
+                fa.target_hum = val8
+            elif op == FA_OP_TARGET_TEMP:
+                fa.target_temp_c = round(val16 / 10.0, 1) if val16 > 50 else float(val16)
+            elif op == FA_OP_PM25:
+                fa.pm25 = val16
+            elif op == FA_OP_CO2:
+                fa.co2 = val16
+            elif op == FA_OP_ROOM_TEMP:
+                fa.room_temp_c = round(val16 / 10.0, 1) if val16 > 50 else float(val16)
+            elif op == FA_OP_HUMIDITY:
+                fa.humidity_pct = val8
+            elif op == FA_OP_PANEL_LOCK:
+                fa.panel_lock = val8
+            else:
+                return events
+            events.append({"type": "fresh_air", "tid": tid, "route": route, "op": op, "val": val16, "is_new": is_new})
+            return events
+
+        # 8. Background music: family 0x18 (scalar + variable-length track title L14494)
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_MUSIC and len(attr) >= 4:
+            is_new = (tid, route) not in self.music_zones
+            mu = self.music_zones.setdefault((tid, route), MusicZoneState())
+            if route not in term.music_routes:
+                term.music_routes.append(route)
+            title = decode_music_track_title(attr)
+            if title is not None:
+                mu.track_title = title
+                op, val = attr[2], len(title)
+            else:
+                op, val = attr[2], attr[3]
+                if op == MUS_OP_POWER:
+                    mu.power_on = val != 0
+                elif op == MUS_OP_SOURCE:
+                    mu.source = val
+                elif op == MUS_OP_VOLUME:
+                    mu.volume = min(100, val)
+                elif op == MUS_OP_PLAY_MODE:
+                    mu.play_mode = val
+                elif op == MUS_OP_MUTE:
+                    mu.muted = val != 0
+                elif op in (MUS_OP_PLAY_STATE, MUS_OP_TRANSPORT):
+                    mu.playing = val == 1
+            events.append({"type": "music", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
+            return events
+
+        # 9. RGBW color light: family 0x19 (FUN_080258d4 + frame_5a_builder_dispatch L14558)
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_RGBW and len(attr) >= 4:
+            is_new = (tid, route) not in self.rgbws
+            rg = self.rgbws.setdefault((tid, route), RGBWState())
+            if route not in term.rgbw_routes:
+                term.rgbw_routes.append(route)
+            op = attr[0]
+            val = attr[3]
+            if op == RGBW_OP_RGB:
+                rg.r, rg.g, rg.b = attr[1], attr[2], attr[3]
+                rg.on = (rg.r > 0 or rg.g > 0 or rg.b > 0 or bool(rg.brightness))
+            elif op in (RGBW_OP_TWO_BYTE, RGBW_OP_CCT):
+                val = (attr[2] << 8) | attr[3]
+                rg.cct_kelvin = val
+            elif op == RGBW_OP_BRIGHTNESS:
+                rg.brightness = 100 if val == 0xFF else min(100, val)
+                rg.on = rg.brightness > 0
+            elif op == RGBW_OP_MODE:
+                rg.mode = val
+            events.append({"type": "rgbw", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
+            return events
+
+        # 10. Motorized curtains / blinds: family 0x21 & 0x22
+        if sub_cmd in _STATE_SUBCMDS and family in (FAM_CURTAIN, FAM_CURTAIN_GRP) and len(attr) >= 4:
             is_new_route = (tid, route) not in self.curtains
             curtain = self.curtains.setdefault((tid, route), CurtainState())
-            term = self._ensure_discovered(tid)
             if route not in term.curtain_routes:
                 term.curtain_routes.append(route)
             op, val = attr[2], attr[3]
@@ -635,15 +1024,31 @@ class P9SStateStore:
                 curtain.online = val != 0
             else:
                 return events
+            events.append({"type": "curtain", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new_route})
+            return events
+
+        # 11. Security / binary sensor zones: family 0x31
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_SECURITY and len(attr) >= 4:
+            is_new = (tid, route) not in self.security_zones
+            sec = self.security_zones.setdefault((tid, route), SecurityZoneState())
+            if route not in term.security_zones:
+                term.security_zones.append(route)
+            op, val = attr[2], attr[3]
+            if op == SEC_OP_ARM:
+                sec.armed = val != 0
+            elif op == SEC_OP_BATTERY:
+                sec.battery_pct = min(100, val)
+            else:
+                sec.triggered = val != 0
+            events.append({"type": "security", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
+            return events
+
+        # 12. Universal raw fallback for any other family (0x41/0x51/0x62/0x71/future)
+        if sub_cmd in _STATE_SUBCMDS:
+            raw_dev = self.raw_devices.setdefault((tid, family, route), RawDeviceState(family=family, route=route))
+            raw_dev.last_attr = bytes(attr)
             events.append(
-                {
-                    "type": "curtain",
-                    "tid": tid,
-                    "route": route,
-                    "op": op,
-                    "val": val,
-                    "is_new": is_new_route,
-                }
+                {"type": "raw", "tid": tid, "family": family, "route": route, "attr_hex": attr.hex().upper()}
             )
             return events
 

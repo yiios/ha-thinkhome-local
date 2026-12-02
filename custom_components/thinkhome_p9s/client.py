@@ -33,20 +33,55 @@ from .protocol import (
     AC_OP_MODE,
     AC_OP_POWER,
     AC_OP_TARGET_TEMP,
+    AC_OP_WIND_DIR,
     CURTAIN_OP_POSITION,
+    CURTAIN_OP_TILT,
+    DIM_OP_BRIGHTNESS,
+    DIM_OP_CCT,
+    FA_OP_AUX_HEAT,
+    FA_OP_BYPASS,
+    FA_OP_FAN,
+    FA_OP_FILTER_RESET,
+    FA_OP_MODE,
+    FA_OP_PANEL_LOCK,
+    FA_OP_POWER,
+    FA_OP_TARGET_HUM,
+    FA_OP_TARGET_TEMP,
+    F1LockState,
     FLOOR_OP_MODE,
     FLOOR_OP_PANEL_LOCK,
     FLOOR_OP_POWER,
     FLOOR_OP_TARGET_TEMP,
     Frame5A,
+    MUS_OP_MUTE,
+    MUS_OP_PLAY_MODE,
+    MUS_OP_POWER,
+    MUS_OP_SOURCE,
+    MUS_OP_TRANSPORT,
+    MUS_OP_VOLUME,
     P9SStateStore,
+    RGBW_OP_BRIGHTNESS,
+    RGBW_OP_MODE,
+    RGBW_OP_RGB,
+    RGBW_OP_TWO_BYTE,
+    SEC_CFG_OP_B2,
     StreamParser5A,
     build_cmd02_challenge,
     build_cmd05_login_ok,
     build_cmd0a_bind,
     build_cmd10_ac,
     build_cmd10_curtain,
+    build_cmd10_curtain_group,
+    build_cmd10_dimmer,
+    build_cmd10_f1_lock,
     build_cmd10_floor_heat,
+    build_cmd10_fresh_air,
+    build_cmd10_keypad_scene,
+    build_cmd10_music,
+    build_cmd10_query,
+    build_cmd10_raw,
+    build_cmd10_rgbw,
+    build_cmd10_security_cfg,
     build_cmd10_single_power,
     build_cmd16_heartbeat_ack,
     build_cmdfe_discovery,
@@ -438,6 +473,188 @@ class P9SClient:
             timeout=timeout,
         )
 
+    async def async_set_curtain_tilt(
+        self, tid: str, route: int, tilt: int, *, wait_ack: bool = False, timeout: float = 3.0
+    ) -> bool:
+        """Control venetian blind slat angle (family 0x21, op=0x20, 0..100)."""
+        tid_up = tid.upper()
+        val = max(0, min(100, int(tilt)))
+        frame = build_cmd10_curtain(self._next_seq(), tid_up, route, val, op=CURTAIN_OP_TILT)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("curtain", tid_up, route, CURTAIN_OP_TILT),
+            expected_val=val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_ac_wind_dir(
+        self, tid: str, route: int, wind_dir: int, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_WIND_DIR, wind_dir)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("ac_zone", tid_up, route, AC_OP_WIND_DIR),
+            expected_val=wind_dir,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_dimmer_brightness(
+        self, tid: str, channel: int, level: int, *, wait_ack: bool = True, timeout: float = 3.5
+    ) -> bool:
+        """Control family 0x12 dimmer brightness (0..100 or 0xFF restore-on)."""
+        tid_up = tid.upper()
+        val = 0xFF if level == 0xFF else max(0, min(100, int(level)))
+        frame = build_cmd10_dimmer(self._next_seq(), tid_up, channel, DIM_OP_BRIGHTNESS, val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("dimmer", tid_up, channel, DIM_OP_BRIGHTNESS),
+            expected_val=val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_dimmer_cct(
+        self, tid: str, channel: int, kelvin: int, *, wait_ack: bool = True, timeout: float = 3.5
+    ) -> bool:
+        """Control family 0x12 CCT color temperature (2700..6500K)."""
+        tid_up = tid.upper()
+        k = max(2000, min(7000, int(kelvin)))
+        frame = build_cmd10_dimmer(self._next_seq(), tid_up, channel, DIM_OP_CCT, k)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("dimmer", tid_up, channel, DIM_OP_CCT),
+            expected_val=k,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_rgbw_rgb(
+        self, tid: str, route: int, r: int, g: int, b: int, *, wait_ack: bool = False, timeout: float = 3.0
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_rgbw(self._next_seq(), tid_up, route, RGBW_OP_RGB, r & 0xFF, g & 0xFF, b & 0xFF)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
+
+    async def async_set_rgbw_brightness(
+        self, tid: str, route: int, level: int, *, wait_ack: bool = False, timeout: float = 3.0
+    ) -> bool:
+        tid_up = tid.upper()
+        val = 0xFF if level == 0xFF else max(0, min(100, int(level)))
+        frame = build_cmd10_rgbw(self._next_seq(), tid_up, route, RGBW_OP_BRIGHTNESS, 0, 0, val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("rgbw", tid_up, route, RGBW_OP_BRIGHTNESS),
+            expected_val=val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_rgbw_cct(
+        self, tid: str, route: int, kelvin: int, *, wait_ack: bool = False, timeout: float = 3.0
+    ) -> bool:
+        """Control family 0x19 RGBW 2-byte CCT over sel=0x10 (op=0x02, DATA[20..21])."""
+        tid_up = tid.upper()
+        k = max(2000, min(7000, int(kelvin)))
+        frame = build_cmd10_rgbw(self._next_seq(), tid_up, route, RGBW_OP_TWO_BYTE, 0, (k >> 8) & 0xFF, k & 0xFF)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("rgbw", tid_up, route, RGBW_OP_TWO_BYTE),
+            expected_val=k,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_fresh_air(
+        self, tid: str, route: int, op: int, value: int, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_fresh_air(self._next_seq(), tid_up, route, op, value)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("fresh_air", tid_up, route, op),
+            expected_val=value,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_music(
+        self, tid: str, route: int, op: int, value: int, *, wait_ack: bool = False, timeout: float = 3.5
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_music(self._next_seq(), tid_up, route, op, value)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("music", tid_up, route, op),
+            expected_val=value,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_security_cfg(
+        self, tid: str, zone: int, val16: int, *, op: int = SEC_CFG_OP_B2, wait_ack: bool = False, timeout: float = 3.5
+    ) -> bool:
+        """Write family 0x31 security config via sel=0x0F (24B DATA, FUN_08026d48)."""
+        tid_up = tid.upper()
+        frame = build_cmd10_security_cfg(self._next_seq(), tid_up, zone, op, val16)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
+
+    async def async_set_f1_lock(self, tid: str, *, unlock: bool) -> bool:
+        """Control smart door lock via sel=0x0F, family=0x91, d18=0xD1."""
+        tid_up = tid.upper()
+        frame = build_cmd10_f1_lock(self._next_seq(), tid_up, unlock=unlock)
+        ok = await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+        if ok:
+            st = self.state.f1_locks.setdefault((tid_up, 1), F1LockState())
+            st.locked = not unlock
+            self._notify()
+        return ok
+
+    async def async_trigger_keypad_scene(
+        self, tid: str, family: int, channel: int, op: int = 0x01, param: int = 0x00
+    ) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_keypad_scene(self._next_seq(), tid_up, family, channel, op, param)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+
+    async def async_set_curtain_group(self, tid: str, route: int, op: int, value: int) -> bool:
+        tid_up = tid.upper()
+        frame = build_cmd10_curtain_group(self._next_seq(), tid_up, route, op, value)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+
+    async def async_query_device(self, tid: str, family: int, route: int = 1, op: int = 0) -> bool:
+        """Active read-only status query (0x21 op=0x90 or 0x22/0x39/0x62 sel=0x20)."""
+        tid_up = tid.upper()
+        frame = build_cmd10_query(self._next_seq(), tid_up, family, route, op)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+
+    async def async_send_raw(
+        self,
+        tid: str,
+        family: int,
+        route: int = 1,
+        *,
+        sel: int = 0x10,
+        d18: int = 0,
+        d19: int = 0,
+        d20: int = 0,
+        d21: int = 0,
+    ) -> bool:
+        """Send an arbitrary 22-byte CMD 0x10 passthrough frame."""
+        tid_up = tid.upper()
+        frame = build_cmd10_raw(self._next_seq(), tid_up, sel, family, route, d18, d19, d20, d21)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+
     def _cancel_pending_acks(self, exc: Exception) -> None:
         for waiters in self._pending_switch_acks.values():
             for _, fut in waiters:
@@ -490,7 +707,7 @@ class P9SClient:
                         self._pending_switch_acks[key] = remaining
                     else:
                         del self._pending_switch_acks[key]
-            elif ev.get("type") in ("ac_zone", "floor_zone", "curtain"):
+            elif ev.get("type") in ("ac_zone", "floor_zone", "curtain", "dimmer", "rgbw", "fresh_air", "music"):
                 ack_key = (ev["type"], ev["tid"], ev["route"], ev["op"])
                 actual_val = ev.get("val")
                 waiters = self._pending_cmd_acks.get(ack_key)

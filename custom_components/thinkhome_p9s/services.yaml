@@ -1,0 +1,166 @@
+send_raw_command:
+  name: 发送原始 CMD 0x10 透传指令
+  description: 向任意 ThinkHome P9S 子终端发送底层 22 字节 CMD 0x10 帧（用于未收录或自定义设备；受全局只读模式保护）。
+  fields:
+    tid:
+      name: 终端 TID
+      description: 16 位十六进制物理终端 ID（8 字节）
+      required: true
+      selector:
+        text:
+    family:
+      name: 协议族 (Family)
+      description: 线缆族代码（十进制或十六进制如 0x11、0x71）
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    route:
+      name: 通道 / 分区号 (Route)
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    sel:
+      name: 选择器 (sel)
+      default: 16
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    d18:
+      name: DATA[18]
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    d19:
+      name: DATA[19]
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    d20:
+      name: DATA[20]
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    d21:
+      name: DATA[21]
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+
+trigger_keypad_scene:
+  name: 触发面板 / 场景按键 (0x41 / 0x51)
+  description: 触发 10 路 (0x41) 或 15 路 (0x51) 场景面板通道。
+  fields:
+    tid:
+      name: 终端 TID
+      required: true
+      selector:
+        text:
+    family:
+      name: 协议族 (65=0x41, 81=0x51)
+      default: 65
+      selector:
+        number:
+          min: 65
+          max: 81
+          mode: box
+    channel:
+      name: 通道号
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    op:
+      name: 操作码 (1 或 2)
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 2
+          mode: box
+    param:
+      name: 附加参数 (DATA[20])
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+
+set_security_arm:
+  name: 安防防区布撤防配置 (0x31 sel=0x0F)
+  description: 通过固件实锤的 sel=0x0F (24 字节 DATA) 通道配置安防防区。
+  fields:
+    tid:
+      name: 终端 TID
+      required: true
+      selector:
+        text:
+    zone:
+      name: 防区号
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    armed:
+      name: 是否布防
+      required: true
+      selector:
+        boolean:
+
+query_device:
+  name: 主动查询静默从机状态
+  description: 发送只读查询帧（0x21 窗帘 op=0x90 探针，或 0x22/0x39/0x62 sel=0x20 主动查询）。
+  fields:
+    tid:
+      name: 终端 TID
+      required: true
+      selector:
+        text:
+    family:
+      name: 协议族 (33=0x21窗帘, 34=0x22窗帘组, 57=0x39电参, 98=0x62面板)
+      default: 33
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: box
+    route:
+      name: 分区号
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    op:
+      name: 查询子码
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box

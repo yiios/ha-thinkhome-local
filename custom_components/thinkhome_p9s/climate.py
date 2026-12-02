@@ -28,9 +28,11 @@ from . import ThinkHomeRuntime, get_runtime
 from .const import (
     AC_FAN_MAP,
     AC_MODE_MAP,
+    AC_SWING_MAP,
     FAN_TO_AC_SPEED,
     HVAC_TO_AC_MODE,
     HW_TYPE_P9X_DN,
+    SWING_TO_AC_WIND,
 )
 from .entity import ThinkHomeEntity
 from .protocol import ClimateZoneState
@@ -150,9 +152,11 @@ class ThinkHomeACZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
         HVACMode.AUTO,
     ]
     _attr_fan_modes = list(AC_FAN_MAP.values())
+    _attr_swing_modes = list(AC_SWING_MAP.values())
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
+        | ClimateEntityFeature.SWING_MODE
         | ClimateEntityFeature.TURN_ON
         | ClimateEntityFeature.TURN_OFF
     )
@@ -231,6 +235,13 @@ class ThinkHomeACZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
         return AC_FAN_MAP.get(z.fan_speed, str(z.fan_speed))
 
     @property
+    def swing_mode(self) -> str | None:
+        z = self._zone()
+        if z is None or z.wind_dir is None:
+            return None
+        return AC_SWING_MAP.get(z.wind_dir, str(z.wind_dir))
+
+    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         z = self._zone()
         return {
@@ -240,6 +251,7 @@ class ThinkHomeACZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
             "online_flag": z.online if z else None,
             "raw_mode": z.mode if z else None,
             "raw_fan_speed": z.fan_speed if z else None,
+            "raw_wind_dir": z.wind_dir if z else None,
         }
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
@@ -294,6 +306,16 @@ class ThinkHomeACZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
             await self._client.async_set_ac_fan(self._tid, self._route, fan_val)
         except ConnectionError as err:
             raise HomeAssistantError(f"设定 {self._attr_name} 风速失败：{err}") from err
+
+    async def async_set_swing_mode(self, swing_mode: str) -> None:
+        self._ensure_write_allowed()
+        wind_val = SWING_TO_AC_WIND.get(swing_mode)
+        if wind_val is None:
+            raise HomeAssistantError(f"不支持的摆风模式：{swing_mode}")
+        try:
+            await self._client.async_set_ac_wind_dir(self._tid, self._route, wind_val)
+        except ConnectionError as err:
+            raise HomeAssistantError(f"设定 {self._attr_name} 风向失败：{err}") from err
 
 
 class ThinkHomeFloorHeatZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):

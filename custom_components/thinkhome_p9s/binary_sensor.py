@@ -1,4 +1,4 @@
-"""Binary sensor platform for ThinkHome P9S gateway & read-only terminals (e.g. P9X-CL)."""
+"""Binary sensor platform for ThinkHome P9S gateway, P9X-CL connectivity & security zones (0x31)."""
 from __future__ import annotations
 
 from typing import Any
@@ -13,12 +13,13 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
-from .const import HW_TYPE_P9X_CL
+from .const import HW_TYPE_P9X_CL, HW_TYPE_SECURITY
 from .entity import ThinkHomeEntity
+from .protocol import SecurityZoneState
 
 
 class DynamicReadOnlyTerminalManager:
-    """Hot-adds read-only connectivity entities for P9X-CL (curtain host, 0x0084)."""
+    """Hot-adds connectivity entities (P9X-CL) and security sensor zones (family 0x31)."""
 
     def __init__(
         self,
@@ -28,15 +29,25 @@ class DynamicReadOnlyTerminalManager:
         self._runtime = runtime
         self._async_add_entities = async_add_entities
         self._created: set[str] = set()
+        self._sec_created: set[tuple[str, int]] = set()
 
-    def sync_live_entities(self) -> list[ThinkHomeReadOnlyTerminalStatus]:
-        new_entities: list[ThinkHomeReadOnlyTerminalStatus] = []
+    def sync_live_entities(self) -> list[BinarySensorEntity]:
+        new_entities: list[BinarySensorEntity] = []
+        st = self._runtime.client.state
+
         for tid, term in list(self._runtime.terminals.items()):
-            if tid in self._created:
-                continue
-            if term.hw_type == HW_TYPE_P9X_CL:
+            if tid not in self._created and term.hw_type == HW_TYPE_P9X_CL:
                 self._created.add(tid)
                 new_entities.append(ThinkHomeReadOnlyTerminalStatus(self._runtime, tid))
+            if term.hw_type == HW_TYPE_SECURITY and (tid, 1) not in self._sec_created:
+                self._sec_created.add((tid, 1))
+                new_entities.append(ThinkHomeSecurityZone(self._runtime, tid, 1))
+
+        for tid, zone in list(st.security_zones.keys()):
+            if (tid, zone) not in self._sec_created:
+                self._sec_created.add((tid, zone))
+                new_entities.append(ThinkHomeSecurityZone(self._runtime, tid, zone))
+
         if new_entities:
             self._async_add_entities(new_entities)
         return new_entities
@@ -53,6 +64,35 @@ async def async_setup_entry(
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)
     manager.sync_live_entities()
+
+
+class ThinkHomeSecurityZone(ThinkHomeEntity, BinarySensorEntity):
+    """Security / alarm binary sensor zone (family 0x31)."""
+
+    _attr_device_class = getattr(BinarySensorDeviceClass, "SAFETY", BinarySensorDeviceClass.CONNECTIVITY)
+
+    def __init__(self, runtime: ThinkHomeRuntime, tid: str, zone: int) -> None:
+        super().__init__(runtime, tid, f"sec_zone_{zone}")
+        self._zone = zone
+        self._attr_name = f"安防防区 #{zone}"
+
+    def _sec(self) -> SecurityZoneState | None:
+        return self._client.state.security_zones.get((self._tid, self._zone))
+
+    @property
+    def is_on(self) -> bool | None:
+        sec = self._sec()
+        return sec.triggered if sec else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        sec = self._sec()
+        return {
+            "terminal_id": self._tid,
+            "zone": self._zone,
+            "armed": sec.armed if sec else None,
+            "battery_pct": sec.battery_pct if sec else None,
+        }
 
 
 class ThinkHomeReadOnlyTerminalStatus(ThinkHomeEntity, BinarySensorEntity):

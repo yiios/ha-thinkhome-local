@@ -1,7 +1,8 @@
-"""Live dynamic Sensor platform for K8pro env sensors, P9C power meters & gateway stats.
+"""Live dynamic Sensor platform for env sensors (0x32), power meters (0x39), fresh air IAQ (0x17) & gateway stats.
 
-Automatically hot-adds sensors whenever P9S discovers a K8pro (0x0013) / P9C (0x001A)
-or whenever ANY terminal emits family 0x32 (env) or family 0x39 (power) telemetry.
+100% backward compatible with v0.4.3 unique_ids and entity counts on existing K8pro/P9C hardware:
+extended air-quality (PM2.5/CO2/VOC/HCHO/PM10) and power-quality (PF/freq/temp) sensors are
+hot-added on demand ONLY when the physical hardware actually emits those metrics.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import ThinkHomeRuntime, get_runtime
-from .const import HW_TYPE_K8PRO, HW_TYPE_P9C
+from .const import BREAKER_HW_TYPES, HW_TYPE_K8PRO, HW_TYPE_PANEL_16
 from .entity import ThinkHomeEntity
 from .protocol import P9SStateStore
 
@@ -47,7 +48,7 @@ class ThinkHomeSensorSpec:
 
 
 class DynamicSensorManager:
-    """Hot-adds env & electrical telemetry sensors dynamically as terminals report in."""
+    """Hot-adds env, electrical & fresh-air telemetry sensors dynamically as terminals report in."""
 
     def __init__(
         self,
@@ -58,6 +59,7 @@ class DynamicSensorManager:
         self._async_add_entities = async_add_entities
         self._env_created: set[str] = set()
         self._power_created: set[str] = set()
+        self._extra_created: set[tuple[str, str]] = set()
 
     def build_gateway_sensors(self) -> list[ThinkHomeSensor]:
         gw_id = self._runtime.coord_id
@@ -92,14 +94,24 @@ class DynamicSensorManager:
         ]
         return [ThinkHomeSensor(self._runtime, spec) for spec in specs]
 
+    def _maybe_add_extra(
+        self, new_specs: list[ThinkHomeSensorSpec], spec: ThinkHomeSensorSpec
+    ) -> None:
+        key = (spec.tid, spec.key)
+        if key not in self._extra_created:
+            self._extra_created.add(key)
+            new_specs.append(spec)
+
     def sync_live_entities(self) -> list[ThinkHomeSensor]:
         new_specs: list[ThinkHomeSensorSpec] = []
         st = self._runtime.client.state
 
         for tid, term in list(self._runtime.terminals.items()):
-            # Environmental sensors: K8pro or any terminal reporting family 0x32
+            # 1. Core environmental sensors (K8pro or family 0x32)
             if tid not in self._env_created and (
-                term.hw_type == HW_TYPE_K8PRO or 0x32 in term.families_seen or tid in st.env_sensors
+                term.hw_type in (HW_TYPE_K8PRO, HW_TYPE_PANEL_16)
+                or 0x32 in term.families_seen
+                or tid in st.env_sensors
             ):
                 self._env_created.add(tid)
                 new_specs.extend(
@@ -134,9 +146,66 @@ class DynamicSensorManager:
                     ]
                 )
 
-            # Electrical telemetry: P9C or any terminal reporting family 0x39
+            # Extended 0x32 IAQ metrics (added dynamically only when actually emitted)
+            env = st.env_sensors.get(tid)
+            if env is not None:
+                if env.pm25 is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "pm25", "PM2.5",
+                            lambda s, t=tid: s.env_sensors[t].pm25 if t in s.env_sensors else None,
+                            device_class=getattr(SensorDeviceClass, "PM25", None),
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit="µg/m³",
+                        ),
+                    )
+                if env.co2 is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "co2", "二氧化碳 CO₂",
+                            lambda s, t=tid: s.env_sensors[t].co2 if t in s.env_sensors else None,
+                            device_class=getattr(SensorDeviceClass, "CO2", None),
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit="ppm",
+                        ),
+                    )
+                if env.voc is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "voc", "VOC",
+                            lambda s, t=tid: s.env_sensors[t].voc if t in s.env_sensors else None,
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit="ppb",
+                        ),
+                    )
+                if env.hcho is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "hcho", "甲醛 HCHO",
+                            lambda s, t=tid: s.env_sensors[t].hcho if t in s.env_sensors else None,
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit="µg/m³",
+                        ),
+                    )
+                if env.pm10 is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "pm10", "PM10",
+                            lambda s, t=tid: s.env_sensors[t].pm10 if t in s.env_sensors else None,
+                            device_class=getattr(SensorDeviceClass, "PM10", None),
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit="µg/m³",
+                        ),
+                    )
+
+            # 2. Core electrical telemetry (P9C or family 0x39)
             if tid not in self._power_created and (
-                term.hw_type == HW_TYPE_P9C or 0x39 in term.families_seen or tid in st.power_meters
+                term.hw_type in BREAKER_HW_TYPES or 0x39 in term.families_seen or tid in st.power_meters
             ):
                 self._power_created.add(tid)
                 new_specs.extend(
@@ -179,6 +248,67 @@ class DynamicSensorManager:
                     ]
                 )
 
+            # Extended 0x39 power-quality metrics (only when reported)
+            meter = st.power_meters.get(tid)
+            if meter is not None:
+                if meter.power_factor is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "power_factor", "功率因数",
+                            lambda s, t=tid: s.power_meters[t].power_factor if t in s.power_meters else None,
+                            device_class=getattr(SensorDeviceClass, "POWER_FACTOR", None),
+                            state_class=SensorStateClass.MEASUREMENT,
+                        ),
+                    )
+                if meter.freq_hz is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "frequency", "电网频率",
+                            lambda s, t=tid: s.power_meters[t].freq_hz if t in s.power_meters else None,
+                            device_class=getattr(SensorDeviceClass, "FREQUENCY", None),
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit="Hz",
+                        ),
+                    )
+                if meter.temp_c is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "meter_temp", "空开温度",
+                            lambda s, t=tid: s.power_meters[t].temp_c if t in s.power_meters else None,
+                            device_class=SensorDeviceClass.TEMPERATURE,
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit=UnitOfTemperature.CELSIUS,
+                        ),
+                    )
+
+        # 3. Fresh air (0x17) built-in PM2.5 / CO2 sensors when reported
+        for (tid, route), fa in list(st.fresh_airs.items()):
+            if fa.pm25 is not None:
+                self._maybe_add_extra(
+                    new_specs,
+                    ThinkHomeSensorSpec(
+                        tid, f"fa_{route}_pm25", f"新风 #{route} PM2.5",
+                        lambda s, t=tid, r=route: s.fresh_airs[(t, r)].pm25 if (t, r) in s.fresh_airs else None,
+                        device_class=getattr(SensorDeviceClass, "PM25", None),
+                        state_class=SensorStateClass.MEASUREMENT,
+                        unit="µg/m³",
+                    ),
+                )
+            if fa.co2 is not None:
+                self._maybe_add_extra(
+                    new_specs,
+                    ThinkHomeSensorSpec(
+                        tid, f"fa_{route}_co2", f"新风 #{route} CO₂",
+                        lambda s, t=tid, r=route: s.fresh_airs[(t, r)].co2 if (t, r) in s.fresh_airs else None,
+                        device_class=getattr(SensorDeviceClass, "CO2", None),
+                        state_class=SensorStateClass.MEASUREMENT,
+                        unit="ppm",
+                    ),
+                )
+
         new_entities = [ThinkHomeSensor(self._runtime, spec) for spec in new_specs]
         if new_entities:
             self._async_add_entities(new_entities)
@@ -219,7 +349,8 @@ class ThinkHomeSensor(ThinkHomeEntity, RestoreEntity, SensorEntity):
         if last is not None and last.state not in (None, "unknown", "unavailable"):
             try:
                 val = float(last.state)
-                self._restored_value = int(val) if self._spec.key in ("illuminance", "energy_raw") else val
+                int_keys = ("illuminance", "energy_raw", "pm25", "co2", "voc", "hcho", "pm10")
+                self._restored_value = int(val) if self._spec.key in int_keys or self._spec.key.endswith(("_pm25", "_co2")) else val
             except ValueError:
                 pass
 

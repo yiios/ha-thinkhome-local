@@ -2,7 +2,7 @@
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/)
 [![IoT Class: Local Push](https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg)](https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push)
-[![Version](https://img.shields.io/badge/version-0.4.3-blue.svg)](custom_components/thinkhome_p9s/manifest.json)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](custom_components/thinkhome_p9s/manifest.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **拯救已倒闭的智轩（ThinkHome）智能家居！**
@@ -37,18 +37,25 @@
 
 ---
 
-## 目前已实测接管的设备
+## 目前已支持的设备（v0.5.0 全品类固件级支持）
 
-只要接在 ThinkHome P9S 网关下面，以下设备装上即可自动识别并控制：
+只要接在 ThinkHome P9S 网关下面，以下设备装上即可自动识别并控制（完全向后兼容 `v0.4.3` 所有实体与 HomeKit 映射）：
 
-| 设备类型 | 型号 | 接入 HA 后的功能 |
+| 设备类型 | 型号 / 协议族 | 接入 HA 后的功能 |
 |---|---|---|
-| **智能灯控** | P8C | 每台 8 路灯光开关，开关状态实时同步 |
-| **智能断路器 / 空开** | P9C | 远程通断电 + 实时监测电压、电流、功率、用电量 |
-| **墙面环境面板** | K8pro | 实时温度、湿度、光照度传感器 |
-| **中央空调** | P9X-KT（大金） | 开关机、制冷/制热/除湿/送风/自动、高中低风速、调温（自动过滤没接室内机的空槽，不生成多余假设备） |
-| **中央地暖** | P9X-DN（海林） | 开关机、调温（`0.5°C` 步进）、室温与水阀状态回显 |
-| **电动窗帘** | P9X-CL（杜亚等） | 开、关、暂停、按百分比（`0–100%`）调开合度 |
+| **智能灯控 / 继电器** | P8C / 墙壁开关 (`0x11`, 1~64 路) | 多路灯光开关，状态实时同步 |
+| **调光 / 双色温 / DALI** | DIMMER / CCT / DALI (`0x12`) | 亮度 `0–100%` + 色温 `2700–6500K` 无极调节（`light`） |
+| **RGBW 彩光灯带** | RGBW-2CH (`0x19` / `0x000D`) | RGB 彩光、亮度、双字节色温调节（`light`） |
+| **智能断路器 / 空开** | P9C (`0x11` + `0x39`) | 远程通断电 + 电压/电流/功率/电量/功率因数/频率/温度 |
+| **墙面环境面板** | K8pro / 空气盒子 (`0x32`) | 温度（含负温）、湿度、光照度 + 按需自动生成 PM2.5 / CO₂ / VOC / 甲醛 / PM10 |
+| **中央空调 / VRF** | P9X-KT (`0x15`) | 开关机、制冷/制热/除湿/送风/自动、风速、摆风风向、调温（自动过滤空槽） |
+| **中央地暖** | P9X-DN (`0x16`) | 开关机（自动处理线缆反相）、`0.5°C` 步进调温、室温与水阀状态回显 |
+| **中央新风 / 全热交换** | P9X-XF (`0x17`) | 开关、4 档风速、6 种模式（自动/换气/全热/旁通/睡眠/除湿）+ 内置 PM2.5/CO₂（`fan`） |
+| **多区背景音乐** | P9X-YY (`0x18`) | 开关、播放/暂停/停止/上下曲、音量、静音、音源切换、曲目名称显示（`media_player`） |
+| **电动窗帘 / 百叶帘** | P9X-CL (`0x21` / `0x22`) | 开、关、暂停、开合度 `0–100%` + 百叶角度调节（`cover`） |
+| **安防传感器 / 布撤防** | SECURITY (`0x31`) | 触发报警/电量（`binary_sensor`）+ `sel=0x0F` 布撤防服务 |
+| **智能门锁 (F1)** | 门锁 (`0x91`, `sel=0x0F`) | 门锁开关控制（`lock`） |
+| **面板场景 & 原始透传** | `0x41`/`0x51` + 任意未知族 | HA 服务：`send_raw_command` / `trigger_keypad_scene` / `set_security_arm` / `query_device` |
 | **主网关诊断** | P9S | 网关在线状态、当前 IP、已发现设备数等诊断信息 |
 
 *(已在 Home Assistant `2026.11.2` + Apple HomeKit Bridge 实机验证通过，重启 HA 后实体和 HomeKit 房间归属均能正常保持。)*

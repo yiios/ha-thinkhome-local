@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.4.3).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.5.0).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -139,9 +139,15 @@ def _install_ha_stubs() -> None:
 
     mkmod("homeassistant.components")
     ha_light = mkmod("homeassistant.components.light")
+    ha_light.ATTR_BRIGHTNESS = "brightness"
+    ha_light.ATTR_COLOR_TEMP_KELVIN = "color_temp_kelvin"
+    ha_light.ATTR_RGB_COLOR = "rgb_color"
 
     class ColorMode(str, Enum):
         ONOFF = "onoff"
+        BRIGHTNESS = "brightness"
+        COLOR_TEMP = "color_temp"
+        RGB = "rgb"
 
     class LightEntity(Entity):
         pass
@@ -160,6 +166,7 @@ def _install_ha_stubs() -> None:
 
     class BinarySensorDeviceClass(str, Enum):
         CONNECTIVITY = "connectivity"
+        SAFETY = "safety"
 
     class BinarySensorEntity(Entity):
         pass
@@ -176,6 +183,11 @@ def _install_ha_stubs() -> None:
         VOLTAGE = "voltage"
         CURRENT = "current"
         POWER = "power"
+        POWER_FACTOR = "power_factor"
+        FREQUENCY = "frequency"
+        PM25 = "pm25"
+        PM10 = "pm10"
+        CO2 = "carbon_dioxide"
 
     class SensorStateClass(str, Enum):
         MEASUREMENT = "measurement"
@@ -193,6 +205,7 @@ def _install_ha_stubs() -> None:
     class ClimateEntityFeature(int):
         TARGET_TEMPERATURE = 1
         FAN_MODE = 8
+        SWING_MODE = 32
         TURN_OFF = 128
         TURN_ON = 256
 
@@ -213,6 +226,7 @@ def _install_ha_stubs() -> None:
 
     ha_cov = mkmod("homeassistant.components.cover")
     ha_cov.ATTR_POSITION = "position"
+    ha_cov.ATTR_TILT_POSITION = "tilt_position"
 
     class CoverDeviceClass(str, Enum):
         CURTAIN = "curtain"
@@ -222,6 +236,7 @@ def _install_ha_stubs() -> None:
         CLOSE = 2
         SET_POSITION = 4
         STOP = 8
+        SET_TILT_POSITION = 128
 
     class CoverEntity(Entity):
         pass
@@ -229,6 +244,54 @@ def _install_ha_stubs() -> None:
     ha_cov.CoverDeviceClass = CoverDeviceClass
     ha_cov.CoverEntityFeature = CoverEntityFeature
     ha_cov.CoverEntity = CoverEntity
+
+    ha_fan = mkmod("homeassistant.components.fan")
+
+    class FanEntityFeature(int):
+        SET_SPEED = 1
+        PRESET_MODE = 8
+        TURN_OFF = 16
+        TURN_ON = 32
+
+    class FanEntity(Entity):
+        pass
+
+    ha_fan.FanEntityFeature = FanEntityFeature
+    ha_fan.FanEntity = FanEntity
+
+    ha_mp = mkmod("homeassistant.components.media_player")
+
+    class MediaPlayerEntityFeature(int):
+        PAUSE = 1
+        VOLUME_SET = 4
+        VOLUME_MUTE = 8
+        PREVIOUS_TRACK = 16
+        NEXT_TRACK = 32
+        TURN_ON = 128
+        TURN_OFF = 256
+        SELECT_SOURCE = 2048
+        STOP = 4096
+        PLAY = 16384
+
+    class MediaPlayerState(str, Enum):
+        OFF = "off"
+        IDLE = "idle"
+        PLAYING = "playing"
+        PAUSED = "paused"
+
+    class MediaPlayerEntity(Entity):
+        pass
+
+    ha_mp.MediaPlayerEntityFeature = MediaPlayerEntityFeature
+    ha_mp.MediaPlayerState = MediaPlayerState
+    ha_mp.MediaPlayerEntity = MediaPlayerEntity
+
+    ha_lock = mkmod("homeassistant.components.lock")
+
+    class LockEntity(Entity):
+        pass
+
+    ha_lock.LockEntity = LockEntity
 
     if "voluptuous" not in sys.modules:
         vol = mkmod("voluptuous")
@@ -899,6 +962,260 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.stop()
             await decoy_mock.stop()
+
+
+class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
+    """Verify v0.5.0 full firmware-verified families, codecs, platforms & raw services."""
+
+    def test_v050_firmware_verified_codecs_and_state_decoding(self) -> None:
+        from custom_components.thinkhome_p9s.const import (
+            FAM_CURTAIN,
+            FAM_CURTAIN_GRP,
+            FAM_KEYPAD_10,
+            FAM_METER,
+        )
+        from custom_components.thinkhome_p9s.protocol import (
+            CURTAIN_GRP_OP_POS,
+            CURTAIN_OP_QUERY,
+            DIM_OP_BRIGHTNESS,
+            DIM_OP_CCT,
+            FA_OP_TARGET_HUM,
+            FA_OP_TARGET_TEMP,
+            MUS_OP_VOLUME,
+            RGBW_OP_RGB,
+            RGBW_OP_TWO_BYTE,
+            SEC_CFG_OP_B2,
+            build_cmd10_curtain_group,
+            build_cmd10_dimmer,
+            build_cmd10_f1_lock,
+            build_cmd10_fresh_air,
+            build_cmd10_keypad_scene,
+            build_cmd10_music,
+            build_cmd10_query,
+            build_cmd10_raw,
+            build_cmd10_rgbw,
+            build_cmd10_security_cfg,
+        )
+
+        parser = StreamParser5A()
+        store = P9SStateStore()
+        tid = "AA03000000000017"
+
+        # 0x12 Dimmer brightness + 2B CCT
+        f_dim_bri = parser.feed(build_cmd10_dimmer(1, tid, 2, DIM_OP_BRIGHTNESS, 75))[0]
+        self.assertEqual(f_dim_bri.data[13:15], b"\x10\x12")
+        self.assertEqual(f_dim_bri.data[20:22], bytes((0x00, 75)))
+        f_dim_cct = parser.feed(build_cmd10_dimmer(2, tid, 2, DIM_OP_CCT, 4000))[0]
+        self.assertEqual(len(f_dim_cct.data), 23)
+        self.assertEqual(f_dim_cct.data[20:23], bytes((0xA4, 0x0F, 0xA0)))
+
+        # 0x17 Fresh Air target_temp / target_hum
+        f_fa = parser.feed(build_cmd10_fresh_air(3, tid, 1, FA_OP_TARGET_TEMP, 23))[0]
+        self.assertEqual(f_fa.data[14], 0x17)
+        self.assertEqual(f_fa.data[19], FA_OP_TARGET_TEMP)
+        self.assertEqual(f_fa.data[21], 23)
+        f_fah = parser.feed(build_cmd10_fresh_air(4, tid, 1, FA_OP_TARGET_HUM, 55))[0]
+        self.assertEqual(f_fah.data[19], FA_OP_TARGET_HUM)
+
+        # 0x18 Music volume + variable-length track title (L14494)
+        f_mu = parser.feed(build_cmd10_music(5, tid, 1, MUS_OP_VOLUME, 42))[0]
+        self.assertEqual(f_mu.data[14], 0x18)
+        self.assertEqual(f_mu.data[20:22], bytes((MUS_OP_VOLUME, 42)))
+        title_bytes = "夜曲".encode("utf-8")
+        mu_rx = parser.feed(
+            build_5a(
+                0,
+                0x90,
+                bytes.fromhex(tid + "FFFE0181180000")
+                + bytes((1, 0x00, 0x01, 0x40, len(title_bytes)))
+                + title_bytes,
+            )
+        )[0]
+        store.apply_frame(mu_rx)
+        self.assertEqual(store.music_zones[(tid, 1)].track_title, "夜曲")
+
+        # 0x19 RGBW (FUN_080258d4): RGB + 2B CCT over sel=0x10 (op=0x02, DATA[20..21])
+        f_rgb = parser.feed(build_cmd10_rgbw(6, tid, 1, RGBW_OP_RGB, 255, 128, 32))[0]
+        self.assertEqual(f_rgb.data[14], 0x19)
+        self.assertEqual(f_rgb.data[18:22], bytes((0x00, 255, 128, 32)))
+        f_rgbcct = parser.feed(build_cmd10_rgbw(7, tid, 1, RGBW_OP_TWO_BYTE, 0, 0x0F, 0xA0))[0]
+        self.assertEqual(f_rgbcct.data[18:22], bytes((0x02, 0, 0x0F, 0xA0)))
+
+        # 0x91 F1 Smart Lock (sel=0x0F, d18=0xD1)
+        f_lk = parser.feed(build_cmd10_f1_lock(8, tid, unlock=True))[0]
+        self.assertEqual(f_lk.data[13:15], b"\x0f\x91")
+        self.assertEqual(f_lk.data[18], 0xD1)
+        self.assertEqual(f_lk.data[21], 1)
+
+        # 0x31 Security write MUST use sel=0x0F, 24B DATA (FUN_08026d48)
+        f_sec = parser.feed(build_cmd10_security_cfg(9, tid, 2, SEC_CFG_OP_B2, 1))[0]
+        self.assertEqual(len(f_sec.data), 24)
+        self.assertEqual(f_sec.data[13:15], b"\x0f\x31")
+        self.assertEqual(f_sec.data[17], 2)
+        self.assertEqual(f_sec.data[21:24], bytes((SEC_CFG_OP_B2, 0x00, 0x01)))
+
+        # 0x41/0x51 Keypad/Scene byte order (L20356/L20386): DATA[20]=param, DATA[21]=op
+        f_kp = parser.feed(build_cmd10_keypad_scene(10, tid, FAM_KEYPAD_10, 4, op=0x02, param=0x77))[0]
+        self.assertEqual(f_kp.data[14], FAM_KEYPAD_10)
+        self.assertEqual(f_kp.data[20:22], bytes((0x77, 0x02)))
+
+        # 0x22 Curtain group + Active queries (0x21 op=0x90 & 0x39 sel=0x20)
+        f_cg = parser.feed(build_cmd10_curtain_group(11, tid, 1, CURTAIN_GRP_OP_POS, 50))[0]
+        self.assertEqual(f_cg.data[14], FAM_CURTAIN_GRP)
+        f_qc = parser.feed(build_cmd10_query(12, tid, FAM_CURTAIN, 2))[0]
+        self.assertEqual(f_qc.data[13:15], b"\x10\x21")
+        self.assertEqual(f_qc.data[20], CURTAIN_OP_QUERY)
+        f_qm = parser.feed(build_cmd10_query(13, tid, FAM_METER, 1, 0x03))[0]
+        self.assertEqual(f_qm.data[13:15], b"\x20\x39")
+        self.assertEqual(f_qm.data[18], 0x03)
+
+        # 0x32 negative temp (-4.50 C) + lux (350 = 3*100+50) + PM2.5 + CO2 + PM10
+        for rt, attr in (
+            (2, bytes((0x01, 4, 50, 0))),
+            (4, bytes((0x00, 3, 50, 0))),
+            (5, bytes((0x00, 0, 35, 0))),
+            (6, bytes((0x00, 6, 40, 0))),
+            (9, bytes((0x00, 0, 52, 0))),
+        ):
+            store.apply_frame(
+                parser.feed(build_5a(0, 0x90, bytes.fromhex(tid + "FFFE0181320000") + bytes((rt,)) + attr))[0]
+            )
+        self.assertAlmostEqual(store.env_sensors[tid].temp_c, -4.5)
+        self.assertEqual(store.env_sensors[tid].illuminance_lux, 350)
+        self.assertEqual(store.env_sensors[tid].pm25, 35)
+        self.assertEqual(store.env_sensors[tid].co2, 640)
+        self.assertEqual(store.env_sensors[tid].pm10, 52)
+
+        # 0x39 extended power_factor (0x05), temp (0x06), freq (0x08)
+        for metric, raw4 in (
+            (0x05, bytes((0x00, 0x00, 0x00, 0x62))),  # 0.98
+            (0x06, bytes((0x00, 0x00, 0x0B, 0xB8))),  # 30.00 C
+            (0x08, bytes((0x00, 0x00, 0x13, 0x88))),  # 50.00 Hz
+        ):
+            store.apply_frame(
+                parser.feed(build_5a(0, 0x90, bytes.fromhex(tid + "FFFE018139000001") + bytes((metric,)) + raw4))[0]
+            )
+        self.assertAlmostEqual(store.power_meters[tid].power_factor, 0.98)
+        self.assertAlmostEqual(store.power_meters[tid].temp_c, 30.0)
+        self.assertAlmostEqual(store.power_meters[tid].freq_hz, 50.0)
+
+        # Raw passthrough builder + RX fallback
+        f_raw = parser.feed(build_cmd10_raw(14, tid, 0x10, 0x71, 1, 2, 0, 0, 9))[0]
+        self.assertEqual(f_raw.data[14], 0x71)
+        store.apply_frame(
+            parser.feed(build_5a(0, 0x90, bytes.fromhex(tid + "FFFE01817100000102000009")))[0]
+        )
+        self.assertEqual(store.raw_devices[(tid, 0x71, 1)].last_attr, bytes((2, 0, 0, 9)))
+
+    async def test_v050_universal_platforms_dimmer_rgbw_fan_music_security_lock(self) -> None:
+        from custom_components.thinkhome_p9s.const import (
+            HW_TYPE_DIMMER_CCT,
+            HW_TYPE_P9X_XF,
+            HW_TYPE_P9X_YY,
+            HW_TYPE_RGBW_2CH,
+            HW_TYPE_SECURITY,
+        )
+        from custom_components.thinkhome_p9s.protocol import F1LockState
+
+        pkg = importlib.import_module("custom_components.thinkhome_p9s")
+        light_mod = importlib.import_module("custom_components.thinkhome_p9s.light")
+        fan_mod = importlib.import_module("custom_components.thinkhome_p9s.fan")
+        mp_mod = importlib.import_module("custom_components.thinkhome_p9s.media_player")
+        bs_mod = importlib.import_module("custom_components.thinkhome_p9s.binary_sensor")
+        lock_mod = importlib.import_module("custom_components.thinkhome_p9s.lock")
+        sens_mod = importlib.import_module("custom_components.thinkhome_p9s.sensor")
+        ha_exc = sys.modules["homeassistant.exceptions"].HomeAssistantError
+
+        client = P9SClient("192.168.1.99", 3030)
+        client.state.connected = True
+        client.state.ready = True
+        sent_frames: list[bytes] = []
+
+        async def _capture_raw(raw: bytes) -> None:
+            sent_frames.append(raw)
+
+        client._send_raw = _capture_raw  # type: ignore[method-assign]
+        runtime = pkg.ThinkHomeRuntime(client=client, coord_id="001AC10499998888", read_only=False)
+
+        tid_dim = "AA03000000000017"
+        tid_rgb = "AA0900000000000D"
+        tid_xf = "AA06000000000082"
+        tid_yy = "AA08000000000083"
+        tid_sec = "AA10000000000015"
+        tid_lk = "AA09000000000091"
+
+        for tid, hw in (
+            (tid_dim, HW_TYPE_DIMMER_CCT),
+            (tid_rgb, HW_TYPE_RGBW_2CH),
+            (tid_xf, HW_TYPE_P9X_XF),
+            (tid_yy, HW_TYPE_P9X_YY),
+            (tid_sec, HW_TYPE_SECURITY),
+        ):
+            t = client.state._ensure_discovered(tid)
+            t.hw_type = hw
+            client._session_bound.add(tid)
+        client._session_bound.add(tid_lk)
+        client.state.f1_locks[(tid_lk, 1)] = F1LockState(locked=True)
+
+        # Feed live IAQ & music track title frames
+        parser = StreamParser5A()
+        client.state.apply_frame(
+            parser.feed(build_5a(0, 0x90, bytes.fromhex(tid_xf + "FFFE01811700000100500012")))[0]
+        )
+        client.state.apply_frame(
+            parser.feed(build_5a(0, 0x90, bytes.fromhex(tid_sec + "FFFE01813100000100000001")))[0]
+        )
+        client.state.apply_frame(
+            parser.feed(build_5a(0, 0x90, bytes.fromhex(tid_yy + "FFFE018118000001000140044A617A7A")))[0]
+        )
+
+        lights: list = []
+        fans: list = []
+        players: list = []
+        bsecs: list = []
+        locks: list = []
+        sensors: list = []
+
+        light_mod.DynamicLightManager(runtime, lights.extend).sync_live_entities()
+        fan_mod.DynamicFreshAirManager(runtime, fans.extend).sync_live_entities()
+        mp_mod.DynamicMusicManager(runtime, players.extend).sync_live_entities()
+        bs_mod.DynamicReadOnlyTerminalManager(runtime, bsecs.extend).sync_live_entities()
+        lock_mod.DynamicLockManager(runtime, locks.extend).sync_live_entities()
+        sens_mod.DynamicSensorManager(runtime, sensors.extend).sync_live_entities()
+
+        self.assertEqual(len(lights), 4)  # 2 dimmer-cct + 2 rgbw
+        self.assertEqual(len(fans), 1)
+        self.assertEqual(len(players), 1)
+        self.assertEqual(len(bsecs), 1)
+        self.assertEqual(len(locks), 1)
+        self.assertTrue(any(s._spec.key == "fa_1_pm25" and s.native_value == 18 for s in sensors))
+        self.assertEqual(players[0].media_title, "Jazz")
+        self.assertIs(bsecs[0].is_on, True)
+
+        # Control dimmer, rgbw, fan, music, lock
+        dim_ent = next(e for e in lights if isinstance(e, light_mod.ThinkHomeDimmerLight))
+        rgb_ent = next(e for e in lights if isinstance(e, light_mod.ThinkHomeRGBWLight))
+        await dim_ent.async_turn_on(brightness=128, color_temp_kelvin=3500)
+        await rgb_ent.async_turn_on(rgb_color=(255, 100, 20), brightness=200)
+        await fans[0].async_turn_on(percentage=75, preset_mode="heat_exchange")
+        await players[0].async_media_play()
+        await players[0].async_set_volume_level(0.45)
+        await locks[0].async_unlock()
+        self.assertIs(locks[0].is_locked, False)
+        self.assertGreaterEqual(len(sent_frames), 8)
+
+        # Read-only mode blocks all writes
+        runtime.read_only = True
+        with self.assertRaises(ha_exc):
+            await dim_ent.async_turn_off()
+        with self.assertRaises(ha_exc):
+            await rgb_ent.async_turn_off()
+        with self.assertRaises(ha_exc):
+            await fans[0].async_turn_off()
+        with self.assertRaises(ha_exc):
+            await players[0].async_media_pause()
+        with self.assertRaises(ha_exc):
+            await locks[0].async_lock()
 
 
 if __name__ == "__main__":
