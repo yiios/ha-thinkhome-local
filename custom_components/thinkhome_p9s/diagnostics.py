@@ -1,0 +1,189 @@
+"""Diagnostics support for ThinkHome P9S Local (Download Diagnostics in HA UI)."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+
+from . import get_runtime
+from .const import DOMAIN
+
+
+def _mask_tid(tid: str | None) -> str | None:
+    """Keep 4-char hardware prefix + 4-char suffix for correlation while redacting middle bytes."""
+    if not tid:
+        return tid
+    clean = str(tid).strip().upper()
+    if len(clean) == 16:
+        return f"{clean[:4]}****{clean[-4:]}"
+    if len(clean) > 6:
+        return f"{clean[:2]}****{clean[-2:]}"
+    return "**REDACTED**"
+
+
+def _mask_host(host: str | None) -> str | None:
+    if not host:
+        return host
+    parts = str(host).split(".")
+    if len(parts) == 4:
+        return f"x.x.x.{parts[3]}"
+    return "**REDACTED**"
+
+
+def _mask_mac(mac: str | None) -> str | None:
+    if not mac:
+        return mac
+    parts = str(mac).split(":")
+    if len(parts) == 6:
+        return f"{parts[0]}:{parts[1]}:XX:XX:XX:{parts[5]}"
+    return "**REDACTED**"
+
+
+def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any]:
+    """Build a privacy-redacted, protocol-complete diagnostic snapshot for issue debugging."""
+    client = runtime.client
+    st = client.state
+
+    terminals_out: list[dict[str, Any]] = []
+    for tid, term in sorted(st.discovered_terminals.items()):
+        bound = st.bound_terminals.get(tid, {})
+        terminals_out.append(
+            {
+                "tid": _mask_tid(tid),
+                "hw_type": f"0x{term.hw_type:04X}" if term.hw_type is not None else bound.get("hw_type"),
+                "product": term.product,
+                "model": term.model,
+                "fw_version": term.fw_version or bound.get("version"),
+                "physical_num": term.physical_num,
+                "bound_in_session": tid in client._session_bound,  # noqa: SLF001
+                "families_seen": [f"0x{fam:02X}" for fam in sorted(term.families_seen)],
+                "switch_channels": sorted(term.switch_channels),
+                "dimmer_channels": sorted(term.dimmer_channels),
+                "rgbw_routes": sorted(term.rgbw_routes),
+                "ac_routes": sorted(term.ac_routes),
+                "floor_routes": sorted(term.floor_routes),
+                "fresh_air_routes": sorted(term.fresh_air_routes),
+                "music_routes": sorted(term.music_routes),
+                "curtain_routes": sorted(term.curtain_routes),
+                "security_zones": sorted(term.security_zones),
+                "f1_lock_routes": sorted(term.f1_lock_routes),
+            }
+        )
+
+    ac_zones_out: list[dict[str, Any]] = []
+    for (tid, route), zone in sorted(st.ac_zones.items()):
+        has_real_data = (
+            (zone.room_temp_c is not None and zone.room_temp_c > 0)
+            or (zone.target_temp_c is not None and zone.target_temp_c > 0)
+            or zone.online is True
+            or zone.power_on is True
+            or (zone.mode is not None and zone.mode > 0)
+        )
+        ac_zones_out.append(
+            {
+                "tid": _mask_tid(tid),
+                "route": route,
+                "passes_entity_filter": has_real_data,
+                **asdict(zone),
+            }
+        )
+
+    floor_zones_out = [
+        {"tid": _mask_tid(tid), "route": route, **asdict(zone)}
+        for (tid, route), zone in sorted(st.floor_zones.items())
+    ]
+
+    env_sensors_out = [
+        {"tid": _mask_tid(tid), **asdict(env)}
+        for tid, env in sorted(st.env_sensors.items())
+    ]
+
+    raw_devices_out = [
+        {
+            "tid": _mask_tid(tid),
+            "family": f"0x{fam:02X}",
+            "route": route,
+            "last_attr_hex": rd.last_attr.hex().upper(),
+        }
+        for (tid, fam, route), rd in sorted(st.raw_devices.items())
+    ]
+
+    cmd07_samples_out = [
+        {
+            "tid": _mask_tid(tid),
+            "subtype": sub,
+            "payload_hex": info.get("payload_hex"),
+            "last_ts": info.get("last_ts"),
+        }
+        for (tid, sub), info in sorted(st.cmd07_samples.items())
+    ]
+
+    cmd90_samples_out = [
+        {
+            "tid": _mask_tid(tid),
+            "sub_cmd": f"0x{sub_cmd:02X}",
+            "family": f"0x{fam:02X}",
+            "route_key": route_key,
+            "body_hex": info.get("body_hex"),
+            "count": info.get("count"),
+            "last_ts": info.get("last_ts"),
+        }
+        for (tid, sub_cmd, fam, route_key), info in sorted(st.cmd90_samples.items())
+    ]
+
+    recent_frames_out: list[dict[str, Any]] = []
+    for item in st.recent_frames[-80:]:
+        cp = dict(item)
+        if "tid" in cp:
+            cp["tid"] = _mask_tid(cp["tid"])
+        recent_frames_out.append(cp)
+
+    return {
+        "integration": DOMAIN,
+        "entry": {
+            "entry_id": entry.entry_id,
+            "read_only": runtime.read_only,
+            "options": dict(entry.options or {}),
+        },
+        "gateway": {
+            "host_masked": _mask_host(client.host),
+            "port": client.port,
+            "coord_id": _mask_tid(st.coord_id or runtime.coord_id),
+            "host_tid": _mask_tid(st.host_tid),
+            "mac_masked": _mask_mac(st.mac),
+            "fw_version": st.fw_version,
+            "connected": st.connected,
+            "ready": st.ready,
+            "rx_frame_count": st.rx_frame_count,
+            "rx_cmd90_count": st.rx_cmd90_count,
+            "heartbeat_count": st.heartbeat_count,
+            "ip_migration_count": client.ip_migration_count,
+            "read_timeout_s": client.read_timeout,
+            "gateway_time": st.gateway_time,
+            "last_time_sync_iso": st.last_time_sync_iso,
+            "time_sync_count": st.time_sync_count,
+        },
+        "terminals": terminals_out,
+        "ac_zones": ac_zones_out,
+        "floor_zones": floor_zones_out,
+        "env_sensors": env_sensors_out,
+        "raw_devices": raw_devices_out,
+        "panel_bindings": {
+            "key_bindings_count": len(st.panel_key_bindings),
+            "climate_bindings_count": len(st.panel_climate_bindings),
+            "learning_active": st.panel_learning_active,
+        },
+        "cmd07_samples": cmd07_samples_out,
+        "cmd90_samples": cmd90_samples_out,
+        "recent_frames": recent_frames_out,
+    }
+
+
+async def async_get_config_entry_diagnostics(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> dict[str, Any]:
+    """Return diagnostics for a ThinkHome P9S config entry."""
+    runtime = get_runtime(hass, entry)
+    return build_diagnostics_payload(runtime, entry)

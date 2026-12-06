@@ -75,11 +75,14 @@ class DynamicClimateManager:
                         new_entities.append(ThinkHomeFloorHeatZone(self._runtime, tid, route))
 
         for (tid, route), zone in list(st.ac_zones.items()):
-            # Filter out phantom/unused VRV slots (only add zones reporting real temp or online=True)
+            # Filter out phantom/unused VRV slots (which emit all-zero state with online=False).
+            # Accept any zone reporting real temp, online=True, power_on=True, or non-zero HVAC mode.
             has_real_data = (
                 (zone.room_temp_c is not None and zone.room_temp_c > 0)
                 or (zone.target_temp_c is not None and zone.target_temp_c > 0)
                 or zone.online is True
+                or zone.power_on is True
+                or (zone.mode is not None and zone.mode > 0)
             )
             if has_real_data and (tid, route) not in self._ac_created:
                 self._ac_created.add((tid, route))

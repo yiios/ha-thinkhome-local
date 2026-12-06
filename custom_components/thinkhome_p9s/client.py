@@ -285,6 +285,13 @@ class P9SClient:
             writer = self._writer
             if writer is None or writer.is_closing():
                 raise ConnectionError("P9S TCP connection is not open")
+            if _LOGGER.isEnabledFor(logging.DEBUG) and len(raw) >= 5 and raw[4] != 0x16:
+                _LOGGER.debug(
+                    "P9S TX cmd=0x%02X seq=0x%02X raw=%s",
+                    raw[4],
+                    raw[2],
+                    raw.hex().upper(),
+                )
             writer.write(raw)
             await writer.drain()
 
@@ -1136,6 +1143,46 @@ class P9SClient:
         await self._send_raw(build_cmd0a_bind(tid_up, self._next_seq(), online=True))
 
     async def _handle_frame(self, frame: Frame5A) -> list[dict]:
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            d = frame.data
+            if frame.cmd == 0x90 and len(d) >= 13:
+                _LOGGER.debug(
+                    "P9S RX cmd=0x90 seq=0x%02X tid=%s sub=0x%02X fam=0x%02X body=%s",
+                    frame.seq,
+                    d[:8].hex().upper(),
+                    d[11],
+                    d[12],
+                    d[13:].hex().upper(),
+                )
+            elif frame.cmd == 0x07 and len(d) >= 11:
+                plen = d[10]
+                _LOGGER.debug(
+                    "P9S RX cmd=0x07 seq=0x%02X tid=%s sub=%d payload=%s",
+                    frame.seq,
+                    d[:8].hex().upper(),
+                    d[9],
+                    d[11 : 11 + plen].hex().upper(),
+                )
+            elif frame.cmd == 0x09 and len(d) >= 18:
+                _LOGGER.debug(
+                    "P9S RX cmd=0x09 seq=0x%02X coord=%s tid=%s",
+                    frame.seq,
+                    d[:8].hex().upper(),
+                    d[10:18].hex().upper(),
+                )
+            elif frame.cmd == 0x04:
+                _LOGGER.debug(
+                    "P9S RX cmd=0x04 heartbeat (#%d)",
+                    self.state.heartbeat_count + 1,
+                )
+            else:
+                _LOGGER.debug(
+                    "P9S RX cmd=0x%02X seq=0x%02X data=%s",
+                    frame.cmd,
+                    frame.seq,
+                    d.hex().upper(),
+                )
+
         # Answer P9S 20.1s heartbeat immediately to prevent USR-WIFI232 watchdog reboot
         if frame.cmd == 0x04:
             try:

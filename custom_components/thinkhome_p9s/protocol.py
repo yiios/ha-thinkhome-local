@@ -1148,6 +1148,15 @@ class P9SStateStore:
     security_zones: dict[tuple[str, int], SecurityZoneState] = field(default_factory=dict)
     f1_locks: dict[tuple[str, int], F1LockState] = field(default_factory=dict)
     raw_devices: dict[tuple[str, int, int], RawDeviceState] = field(default_factory=dict)
+    # Bounded diagnostic telemetry caches (used by HA Download Diagnostics)
+    cmd07_samples: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
+    cmd90_samples: dict[tuple[str, int, int, int], dict[str, Any]] = field(default_factory=dict)
+    recent_frames: list[dict[str, Any]] = field(default_factory=list)
+
+    def _record_recent_frame(self, entry: dict[str, Any]) -> None:
+        self.recent_frames.append(entry)
+        if len(self.recent_frames) > 80:
+            del self.recent_frames[: len(self.recent_frames) - 80]
 
     def _ensure_discovered(self, tid: str) -> DiscoveredTerminal:
         tid_up = tid.upper()
@@ -1237,6 +1246,21 @@ class P9SStateStore:
             subtype = d[9]
             plen = d[10]
             payload = d[11 : 11 + plen]
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            if len(self.cmd07_samples) < 256 or (tid, subtype) in self.cmd07_samples:
+                self.cmd07_samples[(tid, subtype)] = {
+                    "payload_hex": payload.hex().upper(),
+                    "last_ts": now_iso,
+                }
+            self._record_recent_frame(
+                {
+                    "ts": now_iso,
+                    "cmd": "0x07",
+                    "tid": tid,
+                    "sub": subtype,
+                    "payload_hex": payload.hex().upper(),
+                }
+            )
             if subtype == 1 and len(payload) == 6:
                 self.mac = ":".join(f"{b:02X}" for b in payload)
                 events.append({"type": "gateway_mac", "mac": self.mac})
@@ -1277,6 +1301,34 @@ class P9SStateStore:
         body = d[13:]
         term = self._ensure_discovered(tid)
         term.families_seen.add(family)
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        route_key = (
+            body[2]
+            if len(body) >= 3 and body[:2] == b"\x00\x00"
+            else ((body[1] << 8) | (body[2] if len(body) >= 3 else 0) if len(body) >= 2 else 0)
+        )
+        sample_key = (tid, sub_cmd, family, route_key)
+        if sample_key in self.cmd90_samples:
+            sample = self.cmd90_samples[sample_key]
+            sample["body_hex"] = body.hex().upper()
+            sample["count"] = int(sample.get("count", 0)) + 1
+            sample["last_ts"] = now_iso
+        elif len(self.cmd90_samples) < 256:
+            self.cmd90_samples[sample_key] = {
+                "body_hex": body.hex().upper(),
+                "count": 1,
+                "last_ts": now_iso,
+            }
+        self._record_recent_frame(
+            {
+                "ts": now_iso,
+                "cmd": "0x90",
+                "tid": tid,
+                "sub": f"0x{sub_cmd:02X}",
+                "fam": f"0x{family:02X}",
+                "body_hex": body.hex().upper(),
+            }
+        )
 
         # 0. K8pro / wall-panel button binding ACK & LED ACK: sub_cmd=0x1F, family=0x61
         # Must run BEFORE the body[:2] == 00 00 guard because body[1] carries sub (0=key, 1/2=RF, 3=LED)!
@@ -1495,34 +1547,35 @@ class P9SStateStore:
             events.append({"type": "power_meter_cfg", "tid": tid})
             return events
 
-        # 4. Multi-metric environmental sensors (K8pro / Air Quality): family 0x32
+        # 4. Multi-metric environmental sensors (K8pro route 2..9 & multi-sensor panel route 0x21..0x27): family 0x32
+        # Firmware decompiled_annotated.c L31034-31113 (K8pro: route 2/3/4) & L32846-32944 (multi-sensor: route 0x21..0x27)
         if sub_cmd in _STATE_SUBCMDS and family == FAM_ENV_SENSOR and len(attr) >= 4:
             env = self.env_sensors.setdefault(tid, EnvSensorState())
             dec = round(attr[1] + attr[2] / 100.0, 2)
             dec100 = attr[1] * 100 + attr[2]
-            if route == 2:
+            if route in (2, 0x21):
                 if attr[0] & 0x01:
                     dec = -dec
                 env.temp_c = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "temp_c", "value": env.temp_c})
-            elif route == 3:
+            elif route in (3, 0x22):
                 env.humidity_pct = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "humidity_pct", "value": env.humidity_pct})
-            elif route == 4:
+            elif route in (4, 0x23):
                 # Firmware frame_5a_builder_dispatch L14441-14459 (LAB_0800f86a):
-                # route 4 (lux) packs attr[1] = val // 100, attr[2] = val % 100.
+                # lux packs attr[1] = val // 100, attr[2] = val % 100.
                 env.illuminance_lux = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "illuminance_lux", "value": env.illuminance_lux})
-            elif route == 5:
+            elif route in (5, 0x24):
                 env.pm25 = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "pm25", "value": env.pm25})
-            elif route == 6:
+            elif route in (6, 0x25):
                 env.co2 = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "co2", "value": env.co2})
-            elif route == 7:
+            elif route in (7, 0x26):
                 env.voc = attr[1] if (attr[2] == 0 and attr[1] > 0) else dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "voc", "value": env.voc})
-            elif route == 8:
+            elif route in (8, 0x27):
                 env.hcho = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "hcho", "value": env.hcho})
             elif route == 9:

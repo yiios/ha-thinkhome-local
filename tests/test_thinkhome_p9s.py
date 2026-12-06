@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.0).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.1).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -1728,6 +1728,178 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attrs["key_bindings"]), 1)
         self.assertEqual(len(attrs["climate_bindings"]), 1)
         self.assertEqual(attrs["last_button_press"]["gesture_name"], "double")
+
+
+class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
+    """Verify v0.7.1 YAML validity, diagnostics redaction, DEBUG frame logs, 0x32 0x21..0x27 & AC filter."""
+
+    def test_services_yaml_has_only_string_keys(self) -> None:
+        svc_path = COMP_DIR / "services.yaml"
+        raw_text = svc_path.read_text(encoding="utf-8")
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None
+
+        if yaml is not None:
+            data = yaml.safe_load(raw_text)
+            self.assertIsInstance(data, dict)
+            self.assertIn("set_panel_key_led", data)
+            for svc_name, svc_cfg in data.items():
+                self.assertIsInstance(svc_name, str, f"Service key {svc_name!r} is not str")
+                fields = (svc_cfg or {}).get("fields") or {}
+                for field_name in fields:
+                    self.assertIsInstance(
+                        field_name,
+                        str,
+                        f"Field key {field_name!r} in service {svc_name} parsed as non-str (YAML 1.1 boolean?)",
+                    )
+            self.assertIn("on", data["set_panel_key_led"]["fields"])
+        else:
+            # Pure-stdlib fallback: guard against unquoted YAML 1.1 boolean keys under fields:
+            import re
+
+            self.assertNotRegex(raw_text, re.compile(r"^\s+(?:on|off|yes|no|true|false):\s*$", re.MULTILINE | re.IGNORECASE))
+            self.assertIn('"on":', raw_text)
+
+    def test_env_sensor_0x32_extended_routes_and_relaxed_ac_filter(self) -> None:
+        store = P9SStateStore()
+        parser = StreamParser5A()
+
+        # Synthetic unknown env panel HW_0x001D reporting 0x32 on multi-sensor routes 0x21..0x27
+        panel_tid = "101BE203DDDD001D"
+        store.apply_frame(
+            parser.feed(
+                build_5a(
+                    1,
+                    0x07,
+                    bytes.fromhex(panel_tid) + bytes((0x00, 0x05, 0x06, 0x00, 0x1D, 1, 2, 3, 1)),
+                )
+            )[0]
+        )
+        for rt, attr in (
+            (0x21, bytes((0x00, 23, 50, 0x00))),  # 23.5 C
+            (0x22, bytes((0x00, 51, 20, 0x00))),  # 51.2 %
+            (0x23, bytes((0x00, 1, 80, 0x00))),   # 180 lux
+            (0x24, bytes((0x00, 0, 22, 0x00))),   # 22 PM2.5
+            (0x25, bytes((0x00, 5, 40, 0x00))),   # 540 CO2
+            (0x26, bytes((0x00, 15, 0, 0x00))),   # 15 VOC
+            (0x27, bytes((0x00, 0, 12, 0x00))),   # 12 HCHO
+        ):
+            body = bytes((0x00, 0x00, rt)) + attr
+            f = parser.feed(
+                build_5a(2, 0x90, bytes.fromhex(panel_tid) + b"\xff\xfe\x01\x81\x32" + body)
+            )[0]
+            store.apply_frame(f)
+
+        env = store.env_sensors[panel_tid]
+        self.assertAlmostEqual(env.temp_c, 23.5)
+        self.assertAlmostEqual(env.humidity_pct, 51.2)
+        self.assertEqual(env.illuminance_lux, 180)
+        self.assertEqual(env.pm25, 22)
+        self.assertEqual(env.co2, 540)
+        self.assertEqual(env.voc, 15)
+        self.assertEqual(env.hcho, 12)
+
+        # Verify diagnostic sample caches recorded CMD 0x07 & CMD 0x90
+        self.assertIn((panel_tid, 5), store.cmd07_samples)
+        self.assertIn((panel_tid, 0x81, 0x32, 0x21), store.cmd90_samples)
+        self.assertGreaterEqual(len(store.recent_frames), 8)
+
+        # Verify climate.py accepts AC zones reporting non-zero mode even when room/target temp=0 & online=False,
+        # while still rejecting all-zero phantom slots
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.climate import DynamicClimateManager
+
+        ac_tid = "162BE40DEEEE0001"
+        client = P9SClient("192.0.2.10", 3030)
+        client.state = store
+        # Phantom slot (route 1): online=False, power_on=False, mode=0, room_temp=0
+        for op, val in ((0x01, 0), (0x10, 0), (0x20, 0), (0x60, 0)):
+            f = parser.feed(
+                build_5a(
+                    3,
+                    0x90,
+                    bytes.fromhex(ac_tid) + b"\xff\xfe\x01\x81\x15\x00\x00\x01\x00\x00" + bytes((op, val)),
+                )
+            )[0]
+            store.apply_frame(f)
+        # Real Mitsubishi-like slot (route 2): currently OFF, online=False, temp=0, but mode=2 (cool)
+        for op, val in ((0x01, 0), (0x10, 0), (0x20, 2)):
+            f = parser.feed(
+                build_5a(
+                    4,
+                    0x90,
+                    bytes.fromhex(ac_tid) + b"\xff\xfe\x01\x81\x15\x00\x00\x02\x00\x00" + bytes((op, val)),
+                )
+            )[0]
+            store.apply_frame(f)
+
+        added: list = []
+        runtime = ThinkHomeRuntime(client=client, coord_id="001AC10499998888", read_only=False)
+        mgr = DynamicClimateManager(runtime, added.extend)
+        mgr.sync_live_entities()
+        self.assertEqual(len(added), 1)
+        self.assertEqual(added[0]._route, 2)
+
+    async def test_diagnostics_export_redaction_and_debug_frame_logging(self) -> None:
+        import logging
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.diagnostics import async_get_config_entry_diagnostics
+
+        coord = "001AC10499998888"
+        ac_tid = "162BE40DEEEE0001"
+        panel_tid = "101BE203DDDD001D"
+
+        client = P9SClient("192.0.2.55", 3030, expected_coord_id=coord)
+        client.state.coord_id = coord
+        client.state.mac = "AA:BB:CC:11:22:33"
+        client.state.fw_version = "1.29.1"
+        parser = StreamParser5A()
+
+        f_07 = parser.feed(
+            build_5a(
+                1,
+                0x07,
+                bytes.fromhex(panel_tid) + bytes((0x00, 0x05, 0x06, 0x00, 0x1D, 1, 0, 4, 2)),
+            )
+        )[0]
+        f_90 = parser.feed(
+            build_5a(
+                2,
+                0x90,
+                bytes.fromhex(ac_tid) + b"\xff\xfe\x01\x81\x15\x00\x00\x01\x00\x00\x01\x00",
+            )
+        )[0]
+
+        with self.assertLogs("custom_components.thinkhome_p9s.client", level=logging.DEBUG) as cm:
+            await client._handle_frame(f_07)
+            await client._handle_frame(f_90)
+        joined_logs = "\n".join(cm.output)
+        self.assertIn("P9S RX cmd=0x07", joined_logs)
+        self.assertIn("P9S RX cmd=0x90", joined_logs)
+        self.assertIn("fam=0x15", joined_logs)
+
+        hass = types.SimpleNamespace(data={})
+        entry = types.SimpleNamespace(entry_id="diag-entry-1", options={"read_only": False})
+        runtime = ThinkHomeRuntime(client=client, coord_id=coord, read_only=False)
+        hass.data.setdefault("thinkhome_p9s", {})[entry.entry_id] = runtime
+
+        diag = await async_get_config_entry_diagnostics(hass, entry)
+        self.assertEqual(diag["gateway"]["host_masked"], "x.x.x.55")
+        self.assertEqual(diag["gateway"]["mac_masked"], "AA:BB:XX:XX:XX:33")
+        self.assertEqual(diag["gateway"]["coord_id"], "001A****8888")
+        # Full sensitive values must not appear in diagnostics payload
+        raw_str = str(diag)
+        self.assertNotIn("192.0.2.55", raw_str)
+        self.assertNotIn("AA:BB:CC:11:22:33", raw_str)
+        self.assertNotIn(panel_tid, raw_str)
+        self.assertNotIn(ac_tid, raw_str)
+        # Masked correlation IDs + protocol details must be present
+        self.assertTrue(any(t["hw_type"] == "0x001D" and t["tid"] == "101B****001D" for t in diag["terminals"]))
+        self.assertTrue(any(z["tid"] == "162B****0001" and z["passes_entity_filter"] is False for z in diag["ac_zones"]))
+        self.assertTrue(any(s["tid"] == "162B****0001" and s["family"] == "0x15" for s in diag["cmd90_samples"]))
+        self.assertTrue(any(s["tid"] == "101B****001D" and s["subtype"] == 5 for s in diag["cmd07_samples"]))
 
 
 if __name__ == "__main__":
