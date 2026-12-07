@@ -46,6 +46,42 @@ _STR_TO_HVAC: dict[str, HVACMode] = {
     "dry": HVACMode.DRY,
 }
 
+# HA 2026.11+ renamed ClimateEntity temperature_unit/current_temperature/target_temperature
+# to native_* and warns when legacy attributes are defined. Older HA cores (e.g. 2024.x / 2025.x)
+# only read the legacy names and raise AttributeError if _attr_temperature_unit is absent.
+_CLIMATE_USES_NATIVE_TEMP = hasattr(ClimateEntity, "native_temperature_unit")
+
+
+class _ThinkHomeClimateBase(ThinkHomeEntity, RestoreEntity, ClimateEntity):
+    """Cross-version HA ClimateEntity base (zero-warning on HA 2026.11+, full compat on HA < 2026.11)."""
+
+    def _current_temp_c(self) -> float | None:
+        raise NotImplementedError
+
+    def _target_temp_c(self) -> float | None:
+        raise NotImplementedError
+
+    if _CLIMATE_USES_NATIVE_TEMP:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+
+        @property
+        def native_current_temperature(self) -> float | None:
+            return self._current_temp_c()
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            return self._target_temp_c()
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
+
+        @property
+        def current_temperature(self) -> float | None:
+            return self._current_temp_c()
+
+        @property
+        def target_temperature(self) -> float | None:
+            return self._target_temp_c()
+
 
 class DynamicClimateManager:
     """Tracks live AC & floor heating zones and hot-adds new routes dynamically."""
@@ -139,10 +175,9 @@ async def async_setup_entry(
     manager.sync_live_entities()
 
 
-class ThinkHomeACZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
+class ThinkHomeACZone(_ThinkHomeClimateBase):
     """Central AC zone (P9X-KT, family 0x15) with firmware-verified CMD 0x10 control."""
 
-    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_min_temp = 16.0
     _attr_max_temp = 32.0
     _attr_target_temperature_step = 1.0
@@ -210,13 +245,11 @@ class ThinkHomeACZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
         if not self._runtime.write_allowed:
             raise HomeAssistantError("当前处于全局只读模式，请在集成「配置」中关闭只读模式后再操作。")
 
-    @property
-    def native_current_temperature(self) -> float | None:
+    def _current_temp_c(self) -> float | None:
         z = self._zone()
         return z.room_temp_c if z else None
 
-    @property
-    def native_target_temperature(self) -> float | None:
+    def _target_temp_c(self) -> float | None:
         z = self._zone()
         return z.target_temp_c if z else None
 
@@ -321,10 +354,9 @@ class ThinkHomeACZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
             raise HomeAssistantError(f"设定 {self._attr_name} 风向失败：{err}") from err
 
 
-class ThinkHomeFloorHeatZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
+class ThinkHomeFloorHeatZone(_ThinkHomeClimateBase):
     """Floor heating zone (P9X-DN, family 0x16) with firmware-verified CMD 0x10 control."""
 
-    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_min_temp = 5.0
     _attr_max_temp = 35.0
     _attr_target_temperature_step = 0.5
@@ -377,13 +409,11 @@ class ThinkHomeFloorHeatZone(ThinkHomeEntity, RestoreEntity, ClimateEntity):
         if not self._runtime.write_allowed:
             raise HomeAssistantError("当前处于全局只读模式，请在集成「配置」中关闭只读模式后再操作。")
 
-    @property
-    def native_current_temperature(self) -> float | None:
+    def _current_temp_c(self) -> float | None:
         z = self._zone()
         return z.room_temp_c if z else None
 
-    @property
-    def native_target_temperature(self) -> float | None:
+    def _target_temp_c(self) -> float | None:
         z = self._zone()
         if z and z.target_temp_c is not None:
             return z.target_temp_c

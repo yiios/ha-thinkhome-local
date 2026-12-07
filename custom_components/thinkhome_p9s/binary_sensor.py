@@ -13,7 +13,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
-from .const import HW_TYPE_P9X_CL, HW_TYPE_SECURITY
+from .const import HW_TYPE_ENV_SENSOR, HW_TYPE_P9X_CL, HW_TYPE_SECURITY
 from .entity import ThinkHomeEntity
 from .protocol import SecurityZoneState
 
@@ -67,14 +67,22 @@ async def async_setup_entry(
 
 
 class ThinkHomeSecurityZone(ThinkHomeEntity, BinarySensorEntity):
-    """Security / alarm binary sensor zone (family 0x31)."""
-
-    _attr_device_class = getattr(BinarySensorDeviceClass, "SAFETY", BinarySensorDeviceClass.CONNECTIVITY)
+    """Security / alarm or PIR motion binary sensor zone (family 0x31)."""
 
     def __init__(self, runtime: ThinkHomeRuntime, tid: str, zone: int) -> None:
         super().__init__(runtime, tid, f"sec_zone_{zone}")
         self._zone = zone
-        self._attr_name = f"安防防区 #{zone}"
+        term = runtime.terminals.get(tid)
+        if term is not None and term.hw_type == HW_TYPE_ENV_SENSOR:
+            self._attr_device_class = getattr(
+                BinarySensorDeviceClass, "MOTION", BinarySensorDeviceClass.CONNECTIVITY
+            )
+            self._attr_name = "人体移动感应" if zone == 25 else f"人体移动感应 #{zone}"
+        else:
+            self._attr_device_class = getattr(
+                BinarySensorDeviceClass, "SAFETY", BinarySensorDeviceClass.CONNECTIVITY
+            )
+            self._attr_name = f"安防防区 #{zone}"
 
     def _sec(self) -> SecurityZoneState | None:
         return self._client.state.security_zones.get((self._tid, self._zone))

@@ -29,7 +29,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import ThinkHomeRuntime, get_runtime
-from .const import BREAKER_HW_TYPES, HW_TYPE_K8PRO, HW_TYPE_PANEL_16
+from .const import BREAKER_HW_TYPES, HW_TYPE_ENV_SENSOR, HW_TYPE_K8PRO, HW_TYPE_PANEL_16
 from .entity import ThinkHomeEntity
 from .protocol import P9SStateStore
 
@@ -108,9 +108,9 @@ class DynamicSensorManager:
         st = self._runtime.client.state
 
         for tid, term in list(self._runtime.terminals.items()):
-            # 1. Core environmental sensors (K8pro or family 0x32)
+            # 1. Core environmental sensors (K8pro, 8-in-1 env monitor, or family 0x32)
             if tid not in self._env_created and (
-                term.hw_type in (HW_TYPE_K8PRO, HW_TYPE_PANEL_16)
+                term.hw_type in (HW_TYPE_K8PRO, HW_TYPE_PANEL_16, HW_TYPE_ENV_SENSOR)
                 or 0x32 in term.families_seen
                 or tid in st.env_sensors
             ):
@@ -190,6 +190,17 @@ class DynamicSensorManager:
                             lambda s, t=tid: s.env_sensors[t].hcho if t in s.env_sensors else None,
                             state_class=SensorStateClass.MEASUREMENT,
                             unit="µg/m³",
+                        ),
+                    )
+                if env.noise_db is not None:
+                    self._maybe_add_extra(
+                        new_specs,
+                        ThinkHomeSensorSpec(
+                            tid, "noise_db", "环境噪音",
+                            lambda s, t=tid: s.env_sensors[t].noise_db if t in s.env_sensors else None,
+                            device_class=getattr(SensorDeviceClass, "SOUND_PRESSURE", None),
+                            state_class=SensorStateClass.MEASUREMENT,
+                            unit="dB",
                         ),
                     )
                 if env.pm10 is not None:

@@ -917,6 +917,7 @@ class EnvSensorState:
     co2: int | None = None
     voc: int | None = None
     hcho: int | None = None
+    noise_db: int | None = None
     pm10: int | None = None
 
 
@@ -1547,37 +1548,45 @@ class P9SStateStore:
             events.append({"type": "power_meter_cfg", "tid": tid})
             return events
 
-        # 4. Multi-metric environmental sensors (K8pro route 2..9 & multi-sensor panel route 0x21..0x27): family 0x32
-        # Firmware decompiled_annotated.c L31034-31113 (K8pro: route 2/3/4) & L32846-32944 (multi-sensor: route 0x21..0x27)
+        # 4. Multi-metric environmental sensors: family 0x32
+        # Firmware decompiled_annotated.c:
+        #   - K8pro routes 2..9 (L31034-31113)
+        #   - 8-in-1 env monitor (0x001D) routes 0x21..0x27 & mirror 0x41..0x47 (L32846-32944, L14417-14484):
+        #       0x21/0x41=temp, 0x22/0x42=hum, 0x23/0x43=lux, 0x24/0x44=pm25,
+        #       0x25/0x45=co2, 0x26/0x46=voc (dec100), 0x27/0x47=noise_db (LAB_0800f888 single-byte attr[1]).
         if sub_cmd in _STATE_SUBCMDS and family == FAM_ENV_SENSOR and len(attr) >= 4:
             env = self.env_sensors.setdefault(tid, EnvSensorState())
             dec = round(attr[1] + attr[2] / 100.0, 2)
             dec100 = attr[1] * 100 + attr[2]
-            if route in (2, 0x21):
+            if route in (2, 0x21, 0x41):
                 if attr[0] & 0x01:
                     dec = -dec
                 env.temp_c = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "temp_c", "value": env.temp_c})
-            elif route in (3, 0x22):
+            elif route in (3, 0x22, 0x42):
                 env.humidity_pct = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "humidity_pct", "value": env.humidity_pct})
-            elif route in (4, 0x23):
+            elif route in (4, 0x23, 0x43):
                 # Firmware frame_5a_builder_dispatch L14441-14459 (LAB_0800f86a):
                 # lux packs attr[1] = val // 100, attr[2] = val % 100.
                 env.illuminance_lux = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "illuminance_lux", "value": env.illuminance_lux})
-            elif route in (5, 0x24):
+            elif route in (5, 0x24, 0x44):
                 env.pm25 = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "pm25", "value": env.pm25})
-            elif route in (6, 0x25):
+            elif route in (6, 0x25, 0x45):
                 env.co2 = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "co2", "value": env.co2})
-            elif route in (7, 0x26):
-                env.voc = attr[1] if (attr[2] == 0 and attr[1] > 0) else dec100
+            elif route in (7, 0x26, 0x46):
+                env.voc = attr[1] if (route == 7 and attr[2] == 0 and attr[1] > 0) else dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "voc", "value": env.voc})
-            elif route in (8, 0x27):
+            elif route == 8:
                 env.hcho = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "hcho", "value": env.hcho})
+            elif route in (0x27, 0x47):
+                # Firmware LAB_0800f888 packs single-byte noise (dB) into attr[1] with attr[2] = 0.
+                env.noise_db = attr[1]
+                events.append({"type": "env_sensor", "tid": tid, "metric": "noise_db", "value": env.noise_db})
             elif route == 9:
                 env.pm10 = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "pm10", "value": env.pm10})

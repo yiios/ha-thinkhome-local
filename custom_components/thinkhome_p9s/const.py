@@ -71,6 +71,7 @@ HW_TYPE_PANEL_16 = 0x0016
 HW_TYPE_DIMMER_CCT = 0x0017
 HW_TYPE_P9C = 0x001A
 HW_TYPE_P9C_3P = 0x001B
+HW_TYPE_ENV_SENSOR = 0x001D
 HW_TYPE_P9S = 0x0038
 HW_TYPE_PANEL_TOUCH = 0x0057
 HW_TYPE_P9X_KT = 0x0080
@@ -289,6 +290,9 @@ HW_TYPE_CATALOG: dict[int, HardwareProfile] = {
     HW_TYPE_PANEL_16: HardwareProfile(
         HW_TYPE_PANEL_16, "K8pro", "Panel (0x0016)", "ThinkHome 墙壁环境面板", channels=0
     ),
+    HW_TYPE_ENV_SENSOR: HardwareProfile(
+        HW_TYPE_ENV_SENSOR, "ENV-8IN1", "ENV-8IN1 (0x001D)", "ThinkHome 8合1环境监测器", channels=0
+    ),
     HW_TYPE_PANEL_TOUCH: HardwareProfile(
         HW_TYPE_PANEL_TOUCH, "PANEL-X", "PANEL-X (0x0057)", "ThinkHome 多功能触控面板", channels=0
     ),
@@ -439,6 +443,8 @@ class DiscoveredTerminal:
             return f"ThinkHome RGBW 彩光控制器 #{self.physical_num or 1} ({suffix})"
         if self.hw_type in (HW_TYPE_K8PRO, HW_TYPE_PANEL_16):
             return f"ThinkHome K8pro 环境面板 #{self.physical_num or 1} ({suffix})"
+        if self.hw_type == HW_TYPE_ENV_SENSOR:
+            return f"ThinkHome 8合1环境监测器 #{self.physical_num or 1} ({suffix})"
         if self.hw_type == HW_TYPE_SECURITY:
             return f"ThinkHome 安防模块 #{self.physical_num or 1} ({suffix})"
         if self.hw_type == HW_TYPE_P9X_KT:

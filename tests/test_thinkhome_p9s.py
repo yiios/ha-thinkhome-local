@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.1).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.2).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -172,6 +172,7 @@ def _install_ha_stubs() -> None:
     class BinarySensorDeviceClass(str, Enum):
         CONNECTIVITY = "connectivity"
         SAFETY = "safety"
+        MOTION = "motion"
 
     class BinarySensorEntity(Entity):
         pass
@@ -193,6 +194,7 @@ def _install_ha_stubs() -> None:
         PM25 = "pm25"
         PM10 = "pm10"
         CO2 = "carbon_dioxide"
+        SOUND_PRESSURE = "sound_pressure"
 
     class SensorStateClass(str, Enum):
         MEASUREMENT = "measurement"
@@ -223,7 +225,9 @@ def _install_ha_stubs() -> None:
         DRY = "dry"
 
     class ClimateEntity(Entity):
-        pass
+        @property
+        def native_temperature_unit(self):
+            return self._attr_native_temperature_unit
 
     ha_clim.ClimateEntityFeature = ClimateEntityFeature
     ha_clim.HVACMode = HVACMode
@@ -1766,25 +1770,29 @@ class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
         store = P9SStateStore()
         parser = StreamParser5A()
 
-        # Synthetic unknown env panel HW_0x001D reporting 0x32 on multi-sensor routes 0x21..0x27
-        panel_tid = "101BE203DDDD001D"
+        # Synthetic 8-in-1 env monitor HW_0x001D reporting 0x32 on multi-sensor routes 0x21..0x27 & 0x31 PIR
+        panel_tid = "081BE303DDDD001D"
         store.apply_frame(
             parser.feed(
                 build_5a(
                     1,
                     0x07,
-                    bytes.fromhex(panel_tid) + bytes((0x00, 0x05, 0x06, 0x00, 0x1D, 1, 2, 3, 1)),
+                    bytes.fromhex(panel_tid) + bytes((0x00, 0x05, 0x06, 0x00, 0x1D, 1, 1, 5, 1)),
                 )
             )[0]
         )
+        term_1d = store.discovered_terminals[panel_tid]
+        self.assertEqual(term_1d.product, "ENV-8IN1")
+        self.assertIn("8合1环境监测器", term_1d.default_device_name)
+
         for rt, attr in (
             (0x21, bytes((0x00, 23, 50, 0x00))),  # 23.5 C
             (0x22, bytes((0x00, 51, 20, 0x00))),  # 51.2 %
             (0x23, bytes((0x00, 1, 80, 0x00))),   # 180 lux
             (0x24, bytes((0x00, 0, 22, 0x00))),   # 22 PM2.5
             (0x25, bytes((0x00, 5, 40, 0x00))),   # 540 CO2
-            (0x26, bytes((0x00, 15, 0, 0x00))),   # 15 VOC
-            (0x27, bytes((0x00, 0, 12, 0x00))),   # 12 HCHO
+            (0x26, bytes((0x00, 0, 6, 0x00))),    # 6 VOC
+            (0x27, bytes((0x00, 0x1F, 0, 0x00))), # 31 dB noise (single-byte attr[1], NOT 3100 HCHO!)
         ):
             body = bytes((0x00, 0x00, rt)) + attr
             f = parser.feed(
@@ -1798,22 +1806,61 @@ class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env.illuminance_lux, 180)
         self.assertEqual(env.pm25, 22)
         self.assertEqual(env.co2, 540)
-        self.assertEqual(env.voc, 15)
-        self.assertEqual(env.hcho, 12)
+        self.assertEqual(env.voc, 6)
+        self.assertEqual(env.noise_db, 31)
+        self.assertIsNone(env.hcho)
+
+        # Mirror route 0x47 also updates noise_db (single byte)
+        f_47 = parser.feed(
+            build_5a(2, 0x90, bytes.fromhex(panel_tid) + b"\xff\xfe\x01\x81\x32\x00\x00\x47\x00\x28\x00\x00")
+        )[0]
+        store.apply_frame(f_47)
+        self.assertEqual(store.env_sensors[panel_tid].noise_db, 40)
+
+        # PIR motion on family 0x31 route 25 (0x19)
+        f_pir = parser.feed(
+            build_5a(2, 0x90, bytes.fromhex(panel_tid) + b"\xff\xfe\x01\x81\x31\x00\x00\x19\x00\x00\x00\x01")
+        )[0]
+        store.apply_frame(f_pir)
+
+        # Verify sensor.py creates noise_db (dB) and binary_sensor.py creates MOTION sensor for 0x001D
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.binary_sensor import DynamicReadOnlyTerminalManager
+        from custom_components.thinkhome_p9s.sensor import DynamicSensorManager
+        from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+        from homeassistant.components.sensor import SensorDeviceClass
+
+        client = P9SClient("192.0.2.10", 3030)
+        client.state = store
+        runtime = ThinkHomeRuntime(client=client, coord_id="001AC10499998888", read_only=False)
+
+        sens_added: list = []
+        DynamicSensorManager(runtime, sens_added.extend).sync_live_entities()
+        noise_ents = [e for e in sens_added if e._spec.key == "noise_db"]
+        self.assertEqual(len(noise_ents), 1)
+        self.assertEqual(noise_ents[0].native_value, 40)
+        self.assertEqual(noise_ents[0]._attr_native_unit_of_measurement, "dB")
+        self.assertEqual(noise_ents[0]._attr_device_class, SensorDeviceClass.SOUND_PRESSURE)
+        self.assertFalse(any(e._spec.key == "hcho" for e in sens_added))
+
+        bs_added: list = []
+        DynamicReadOnlyTerminalManager(runtime, bs_added.extend).sync_live_entities()
+        pir_ents = [e for e in bs_added if e._zone == 25]
+        self.assertEqual(len(pir_ents), 1)
+        self.assertEqual(pir_ents[0]._attr_device_class, BinarySensorDeviceClass.MOTION)
+        self.assertEqual(pir_ents[0]._attr_name, "人体移动感应")
+        self.assertTrue(pir_ents[0].is_on)
 
         # Verify diagnostic sample caches recorded CMD 0x07 & CMD 0x90
         self.assertIn((panel_tid, 5), store.cmd07_samples)
         self.assertIn((panel_tid, 0x81, 0x32, 0x21), store.cmd90_samples)
-        self.assertGreaterEqual(len(store.recent_frames), 8)
+        self.assertGreaterEqual(len(store.recent_frames), 9)
 
         # Verify climate.py accepts AC zones reporting non-zero mode even when room/target temp=0 & online=False,
         # while still rejecting all-zero phantom slots
-        from custom_components.thinkhome_p9s import ThinkHomeRuntime
         from custom_components.thinkhome_p9s.climate import DynamicClimateManager
 
         ac_tid = "162BE40DEEEE0001"
-        client = P9SClient("192.0.2.10", 3030)
-        client.state = store
         # Phantom slot (route 1): online=False, power_on=False, mode=0, room_temp=0
         for op, val in ((0x01, 0), (0x10, 0), (0x20, 0), (0x60, 0)):
             f = parser.feed(
@@ -1836,11 +1883,74 @@ class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
             store.apply_frame(f)
 
         added: list = []
-        runtime = ThinkHomeRuntime(client=client, coord_id="001AC10499998888", read_only=False)
         mgr = DynamicClimateManager(runtime, added.extend)
         mgr.sync_live_entities()
         self.assertEqual(len(added), 1)
         self.assertEqual(added[0]._route, 2)
+
+    def test_climate_dual_version_ha_compat_legacy_and_native(self) -> None:
+        """Verify climate.py works on both HA < 2026.11 (2025.8.3) and HA >= 2026.11 with zero warnings."""
+        import homeassistant.components.climate as ha_clim
+        from homeassistant.helpers.entity import Entity
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        import custom_components.thinkhome_p9s.climate as clim_mod
+        from custom_components.thinkhome_p9s.protocol import ClimateZoneState
+
+        orig_climate_cls = ha_clim.ClimateEntity
+        client = P9SClient("192.0.2.20", 3030)
+        ac_tid = "162BE40DEEEE0004"
+        dn_tid = "162BE504EEEE0001"
+        client.state.ac_zones[(ac_tid, 4)] = ClimateZoneState(
+            power_on=True, mode=2, target_temp_c=25.0, room_temp_c=23.0, fan_speed=3
+        )
+        client.state.floor_zones[(dn_tid, 1)] = ClimateZoneState(
+            power_on=True, target_temp_c=22.5, room_temp_c=21.0
+        )
+        runtime = ThinkHomeRuntime(client=client, coord_id="001AC10499998888", read_only=False)
+
+        try:
+            # 1. Simulate HA < 2026.11 (e.g. 2025.8.3): ClimateEntity only has temperature_unit
+            class LegacyClimateEntity(Entity):
+                @property
+                def temperature_unit(self):
+                    return self._attr_temperature_unit
+
+            ha_clim.ClimateEntity = LegacyClimateEntity
+            importlib.reload(clim_mod)
+            self.assertFalse(clim_mod._CLIMATE_USES_NATIVE_TEMP)
+
+            ac_legacy = clim_mod.ThinkHomeACZone(runtime, ac_tid, 4)
+            dn_legacy = clim_mod.ThinkHomeFloorHeatZone(runtime, dn_tid, 1)
+            self.assertEqual(ac_legacy.temperature_unit, "°C")
+            self.assertAlmostEqual(ac_legacy.current_temperature, 23.0)
+            self.assertAlmostEqual(ac_legacy.target_temperature, 25.0)
+            self.assertFalse(hasattr(ac_legacy, "_attr_native_temperature_unit"))
+            self.assertEqual(dn_legacy.temperature_unit, "°C")
+            self.assertAlmostEqual(dn_legacy.current_temperature, 21.0)
+            self.assertAlmostEqual(dn_legacy.target_temperature, 22.5)
+
+            # 2. Simulate HA >= 2026.11: ClimateEntity has native_temperature_unit
+            class ModernClimateEntity(Entity):
+                @property
+                def native_temperature_unit(self):
+                    return self._attr_native_temperature_unit
+
+            ha_clim.ClimateEntity = ModernClimateEntity
+            importlib.reload(clim_mod)
+            self.assertTrue(clim_mod._CLIMATE_USES_NATIVE_TEMP)
+
+            ac_mod = clim_mod.ThinkHomeACZone(runtime, ac_tid, 4)
+            dn_mod = clim_mod.ThinkHomeFloorHeatZone(runtime, dn_tid, 1)
+            self.assertEqual(ac_mod.native_temperature_unit, "°C")
+            self.assertAlmostEqual(ac_mod.native_current_temperature, 23.0)
+            self.assertAlmostEqual(ac_mod.native_target_temperature, 25.0)
+            self.assertFalse(hasattr(ac_mod, "_attr_temperature_unit"))
+            self.assertEqual(dn_mod.native_temperature_unit, "°C")
+            self.assertAlmostEqual(dn_mod.native_current_temperature, 21.0)
+            self.assertAlmostEqual(dn_mod.native_target_temperature, 22.5)
+        finally:
+            ha_clim.ClimateEntity = orig_climate_cls
+            importlib.reload(clim_mod)
 
     async def test_diagnostics_export_redaction_and_debug_frame_logging(self) -> None:
         import logging
