@@ -7,6 +7,11 @@ DOMAIN = "thinkhome_p9s"
 
 DEFAULT_PORT = 3030
 DEFAULT_DISCOVERY_WINDOW_SECONDS = 45.0
+AC_SCAN_WINDOW_SECONDS = 90.0
+# Captures show heartbeat intervals of 20–25 s. Check on demand before the
+# 48 s background read timeout, without adding probes to the bus.
+CONTROL_HEARTBEAT_LIMIT = 27.0
+CONTROL_READY_TIMEOUT = 12.0
 DEFAULT_DISCOVERY_SCAN_SECONDS = 30.0
 DEFAULT_DISCOVERY_POST_SECONDS = 10.0
 
@@ -15,8 +20,10 @@ CONF_COORD_ID = "coord_id"
 CONF_SUBNET = "subnet"
 
 # ConfigEntry options keys
+CONF_AUTO_TIME_SYNC = "auto_time_sync"
 CONF_READ_ONLY = "read_only"
 CONF_RESCAN_NOW = "rescan_now"
+CONF_AC_SCAN_ONCE = "ac_scan_once"
 
 PLATFORMS: tuple[str, ...] = (
     "binary_sensor",
@@ -69,6 +76,7 @@ HW_TYPE_K8PRO = 0x0013
 HW_TYPE_SECURITY = 0x0015
 HW_TYPE_PANEL_16 = 0x0016
 HW_TYPE_DIMMER_CCT = 0x0017
+HW_TYPE_P4DC = 0x0018
 HW_TYPE_P9C = 0x001A
 HW_TYPE_P9C_3P = 0x001B
 HW_TYPE_ENV_SENSOR = 0x001D
@@ -82,7 +90,7 @@ HW_TYPE_P9X_CL = 0x0084
 
 BREAKER_HW_TYPES: frozenset[int] = frozenset({HW_TYPE_P9C, HW_TYPE_P9C_3P, HW_TYPE_BREAKER_A, HW_TYPE_BREAKER_C})
 DIMMER_HW_TYPES: frozenset[int] = frozenset(
-    {HW_TYPE_DIMMER_4CH, HW_TYPE_DIMMER_8CH, HW_TYPE_DIMMER_DALI, HW_TYPE_DIMMER_CCT}
+    {HW_TYPE_DIMMER_4CH, HW_TYPE_DIMMER_8CH, HW_TYPE_DIMMER_DALI, HW_TYPE_DIMMER_CCT, HW_TYPE_P4DC}
 )
 PANEL_HW_TYPES: frozenset[int] = frozenset({HW_TYPE_K8PRO, HW_TYPE_PANEL_16})
 
@@ -211,7 +219,7 @@ EVENT_PANEL_BUTTON_PRESS = "thinkhome_p9s_button_press"
 STORAGE_KEY_BINDINGS = "thinkhome_p9s_panel_bindings"
 STORAGE_VERSION_BINDINGS = 1
 
-PANEL_ITEM_POWER = 0x01      # 显示电量 (RS-485 reg 0x11)
+PANEL_ITEM_POWER = 0x01      # 显示用电量 (RS-485 reg 0x11，待实机核对)
 PANEL_ITEM_TEMP = 0x03       # 显示温度 (RS-485 reg 0x12)
 PANEL_ITEM_TIME = 0x04       # 显示时间 (RS-485 reg 0x13)
 
@@ -265,6 +273,9 @@ HW_TYPE_CATALOG: dict[int, HardwareProfile] = {
     ),
     HW_TYPE_P9C: HardwareProfile(
         HW_TYPE_P9C, "P9C", "P9C (THP-H9C2)", "ThinkHome P9C 智能断路器", channels=1
+    ),
+    HW_TYPE_P4DC: HardwareProfile(
+        HW_TYPE_P4DC, "P4DC", "P4DC (0x0018)", "ThinkHome P4DC 四路调光控制器", channels=4
     ),
     HW_TYPE_DIMMER_4CH: HardwareProfile(
         HW_TYPE_DIMMER_4CH, "DIMMER", "DIMMER-4CH (0x0009)", "ThinkHome 4路调光控制器", channels=4
@@ -437,6 +448,8 @@ class DiscoveredTerminal:
         if self.hw_type in BREAKER_HW_TYPES:
             tag = f"#{self.physical_num:02d}" if self.physical_num else f"({suffix})"
             return f"ThinkHome P9C 断路器 {tag} ({suffix})"
+        if self.hw_type == HW_TYPE_P4DC:
+            return f"ThinkHome P4DC 调光控制器 #{self.physical_num or 1} ({suffix})"
         if self.hw_type in DIMMER_HW_TYPES:
             return f"ThinkHome 调光控制器 #{self.physical_num or 1} ({suffix})"
         if self.hw_type == HW_TYPE_RGBW_2CH:

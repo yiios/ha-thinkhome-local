@@ -940,6 +940,13 @@ class RGBWState:
     mode: int | None = None
 
 
+def valid_ac_report(route: int, op: int, val: int) -> bool:
+    """Positive evidence from a single report, independent of cached state."""
+    return 1 <= route <= 64 and val > 0 and op in (
+        0x01, AC_OP_POWER, AC_OP_MODE, AC_OP_TARGET_TEMP, AC_OP_ROOM_TEMP
+    )
+
+
 @dataclass
 class ClimateZoneState:
     online: bool | None = None
@@ -1126,6 +1133,12 @@ class P9SStateStore:
     gateway_time: dict[str, int] | None = None
     last_time_sync_iso: str | None = None
     time_sync_count: int = 0
+    clock_sent_at: str | None = None
+    clock_source: str | None = None
+    gateway_report_at: str | None = None
+    gateway_offset_seconds: int | None = None
+    gateway_report_after_send: bool = False
+    gateway_report_prior_send_at: str | None = None
     bound_terminals: dict[str, dict[str, Any]] = field(default_factory=dict)
     discovered_terminals: dict[str, DiscoveredTerminal] = field(default_factory=dict)
     switches: dict[tuple[str, int], bool] = field(default_factory=dict)
@@ -1142,6 +1155,11 @@ class P9SStateStore:
     panel_learning_target: dict[str, Any] | None = None
     last_panel_button_event: dict[str, Any] | None = None
     ac_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
+    # Keep passive controller reports separate from zone state and command ACKs.
+    ac_da_reports: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ac_session_routes: dict[str, set[int]] = field(default_factory=dict)
+    ac_live_terminals: set[str] = field(default_factory=set)
+    known_ac_routes: set[tuple[str, int]] = field(default_factory=set)
     floor_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     fresh_airs: dict[tuple[str, int], FreshAirState] = field(default_factory=dict)
     music_zones: dict[tuple[str, int], MusicZoneState] = field(default_factory=dict)
@@ -1214,6 +1232,33 @@ class P9SStateStore:
             except (KeyError, TypeError, ValueError):
                 continue
 
+    def record_gateway_clock(self, received_at: datetime) -> None:
+        """Compare a gateway sample to HA wall time, never to the panel display."""
+        self.gateway_report_at = received_at.isoformat(timespec="seconds")
+        self.gateway_report_after_send = self.clock_sent_at is not None
+        self.gateway_report_prior_send_at = self.clock_sent_at
+        self.gateway_offset_seconds = None
+        if not self.gateway_time:
+            return
+        try:
+            sample = datetime(**{k: v for k, v in self.gateway_time.items() if k != "weekday"})
+        except ValueError:
+            return  # Uninitialized gateways can send a zero date.
+        if 1970 <= sample.year <= 2099:
+            local = received_at.replace(tzinfo=None, microsecond=0)
+            self.gateway_offset_seconds = int((sample - local).total_seconds())
+
+    def clock_diagnostics(self) -> dict[str, Any]:
+        return {
+            "clock_sent_at": self.clock_sent_at,
+            "clock_source": self.clock_source,
+            "gateway_report_at": self.gateway_report_at,
+            "gateway_offset_seconds": self.gateway_offset_seconds,
+            "gateway_report_after_send": self.gateway_report_after_send,
+            "gateway_report_prior_send_at": self.gateway_report_prior_send_at,
+            "panel_clock_status": "no_readback",
+        }
+
     def apply_frame(self, frame: Frame5A) -> list[dict[str, Any]]:
         """Update store from a Frame5A and return structured change events."""
         self.rx_frame_count += 1
@@ -1268,7 +1313,10 @@ class P9SStateStore:
             elif subtype == 2 and len(payload) >= 5:
                 self.fw_version = f"{payload[2]}.{payload[3]}.{payload[4]}"
                 events.append({"type": "gateway_fw", "fw_version": self.fw_version})
-            elif subtype == 3 and len(payload) >= 8:
+            elif (
+                subtype == 3 and d[8] == 0 and plen == 8 and len(d) == 19
+                and (self.coord_id is None or self.coord_id == tid)
+            ):
                 dt_info = decode_p9s_datetime(payload)
                 self.gateway_time = dt_info
                 events.append({"type": "time_request", "tid": tid, "time": dt_info})
@@ -1452,6 +1500,18 @@ class P9SStateStore:
         route = body[2]
         attr = body[3:]
 
+        # P9S 1.29.1 translates the AC controller's F4 item to 1F/91/DA/15.
+        # The fixed 01 is not a zone. No verified brand or protocol lookup yet.
+        if (
+            sub_cmd == 0x1F and family == FAM_F1F2 and route == 1
+            and len(attr) == 5 and attr[:2] == bytes((0xDA, FAM_AC))
+        ):
+            self.ac_da_reports[tid] = {
+                "payload_hex": attr[2:].hex().upper(),
+                "last_ts": now_iso,
+            }
+            return events
+
         # 1. Switch / relay status: family 0x11
         if sub_cmd in _STATE_SUBCMDS and family == FAM_SWITCH and len(attr) >= 4:
             is_on = attr[3] != 0
@@ -1594,6 +1654,10 @@ class P9SStateStore:
 
         # 5. Central AC / VRF: family 0x15
         if sub_cmd in _STATE_SUBCMDS and family == FAM_AC and len(attr) >= 4:
+            self.ac_session_routes.setdefault(tid, set()).add(route)
+            if sub_cmd == 0x81 and valid_ac_report(route, attr[2], attr[3]):
+                self.ac_live_terminals.add(tid)
+                self.known_ac_routes.add((tid, route))
             is_new_route = (tid, route) not in self.ac_zones
             zone = self.ac_zones.setdefault((tid, route), ClimateZoneState())
             if route not in term.ac_routes:
@@ -1836,8 +1900,8 @@ class P9SStateStore:
                         }
                     )
                 return events
-            if op == PANEL_OP_SHOW_ITEM:
-                enabled = attr[1] != 0x02
+            if op == PANEL_OP_SHOW_ITEM and attr[1] in (1, 2):
+                enabled = attr[1] == 1
                 item = attr[2]
                 pd = self.panel_displays.setdefault(tid, PanelDisplayState())
                 if item == PANEL_ITEM_POWER:

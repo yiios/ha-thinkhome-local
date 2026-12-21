@@ -1,4 +1,4 @@
-"""ThinkHome P9S Local Home Assistant integration (v0.7.0 universal + K8pro binding edition)."""
+"""ThinkHome P9S Local Home Assistant integration (universal + K8pro binding edition)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
 try:
     from homeassistant.helpers.storage import Store
@@ -18,6 +19,8 @@ except ImportError:  # pragma: no cover - lightweight offline unit test stubs
 
 from .client import P9SClient
 from .const import (
+    CONF_AC_SCAN_ONCE,
+    CONF_AUTO_TIME_SYNC,
     CONF_COORD_ID,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
@@ -162,14 +165,20 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
         target_cid = str(d.get("coord_id") or "").replace(" ", "").replace(":", "").replace("-", "").upper()
         dt_val: datetime | None = None
         if d.get("datetime"):
-            dt_val = datetime.fromisoformat(str(d["datetime"]))
+            try:
+                dt_val = datetime.fromisoformat(str(d["datetime"]))
+            except ValueError as err:
+                raise HomeAssistantError("请提供 ISO 格式的校时时间") from err
         matched = [
             rt for rt in runtimes if not target_cid or rt.coord_id.upper() == target_cid
         ]
         if not matched:
-            matched = [runtimes[0]]
+            raise HomeAssistantError("未找到指定的 ThinkHome 网关，未发送校时指令。")
         for rt in matched:
-            await rt.client.async_sync_time(dt_val)
+            try:
+                await rt.client.async_sync_time(dt_val, source="service")
+            except (OSError, ValueError) as err:
+                raise HomeAssistantError(f"发送网关校时指令失败：{err}") from err
 
     async def _handle_set_panel_display(call: Any) -> None:
         d = call.data
@@ -183,7 +192,10 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
             ("show_power", PANEL_ITEM_POWER),
         ):
             if key in d and d[key] is not None:
-                await rt.client.async_set_panel_show_item(tid, item, bool(d[key]), wait_ack=True)
+                try:
+                    await rt.client.async_set_panel_show_item(tid, item, bool(d[key]), wait_ack=True)
+                except (OSError, ValueError) as err:
+                    raise HomeAssistantError(f"设置面板显示失败：{err}") from err
 
     async def _handle_set_panel_light(call: Any) -> None:
         d = call.data
@@ -429,6 +441,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         port=port,
         expected_coord_id=coord_id or None,
         on_host_changed=_on_host_changed,
+        auto_time_sync=bool(entry.options.get(CONF_AUTO_TIME_SYNC, True)),
+        control_allowed=lambda: not entry.options.get(CONF_READ_ONLY, False),
+        local_now=dt_util.now,
     )
     if coord_id:
         client.state.coord_id = coord_id
@@ -495,13 +510,15 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         return
 
     runtime.read_only = bool(entry.options.get(CONF_READ_ONLY, False))
-    if entry.options.get(CONF_RESCAN_NOW, False):
+    runtime.client.set_auto_time_sync(bool(entry.options.get(CONF_AUTO_TIME_SYNC, True)))
+    ac_scan = bool(entry.options.get(CONF_AC_SCAN_ONCE, False))
+    if ac_scan or entry.options.get(CONF_RESCAN_NOW, False):
         _LOGGER.info("Triggering immediate live P9S RS-485 re-scan for %s", runtime.client.host)
         hass.config_entries.async_update_entry(
             entry,
-            options={**entry.options, CONF_RESCAN_NOW: False},
+            options={**entry.options, CONF_RESCAN_NOW: False, CONF_AC_SCAN_ONCE: False},
         )
-        await runtime.client.async_trigger_rescan()
+        await runtime.client.async_trigger_rescan(ac_scan=ac_scan)
     runtime.client._notify()  # noqa: SLF001
 
 
