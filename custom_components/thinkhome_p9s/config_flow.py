@@ -12,7 +12,6 @@ from homeassistant.core import callback
 
 from .const import (
     CONF_AC_SCAN_ONCE,
-    CONF_AUTO_TIME_SYNC,
     CONF_COORD_ID,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
@@ -192,10 +191,6 @@ class ThinkHomeP9SOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_READ_ONLY,
                     default=bool(opts.get(CONF_READ_ONLY, False)),
-                ): bool,
-                vol.Optional(
-                    CONF_AUTO_TIME_SYNC,
-                    default=bool(opts.get(CONF_AUTO_TIME_SYNC, True)),
                 ): bool,
                 vol.Optional(
                     CONF_RESCAN_NOW,

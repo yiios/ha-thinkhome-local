@@ -11,6 +11,8 @@ Live dynamic discovery architecture (zero snapshotted device lists):
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 import logging
 from time import monotonic
@@ -32,7 +34,6 @@ from .const import (
     PANEL_BIND_SUB_LED,
     PANEL_CURTAIN_ACTION_OPEN,
     PANEL_GESTURE_SINGLE,
-    PANEL_ITEM_TIME,
     PANEL_OP_BG_COLOR,
     PANEL_OP_CLIMATE_BIND,
     PANEL_OP_IND_COLOR,
@@ -138,6 +139,69 @@ class _WrongGatewayError(ConnectionError):
     """Raised when the IP now hosts a different P9S coord_id (DHCP IP swap)."""
 
 
+@dataclass
+class _HeartbeatSession:
+    """Timing only. A completed local write does not prove gateway receipt."""
+
+    started: float
+    mode: str = "normal"
+    ready: float | None = None
+    received: int = 0
+    ignored: int = 0
+    normal_writes: int = 0
+    short_writes: int = 0
+    first_beat: float | None = None
+    last_beat: float | None = None
+    last_rx: float | None = None
+    closed_discovery: float | None = None
+    last_clock: float | None = None
+    max_write_ms: float = 0.0
+    outcome: str = "connected"
+
+    def third_beat_timeout(self) -> bool:
+        """Match the observed 20s, 40s, ~65s pattern followed by silence."""
+        return (
+            self.outcome == "read_timeout"
+            and self.ready is not None and self.closed_discovery is not None
+            and self.last_clock is None and not self.ignored
+            and self.received == self.normal_writes == 3
+            and self.first_beat is not None and self.last_beat is not None
+            and 50 <= self.last_beat - self.ready <= 90
+            and self.last_beat - self.first_beat >= 35
+            and self.last_beat >= self.closed_discovery
+            and self.last_rx is not None and self.last_rx - self.last_beat <= 5
+        )
+
+    def sustained_short_replies(self) -> bool:
+        """Require ongoing heartbeats beyond the usual ~113s timeout."""
+        return (
+            self.ready is not None and self.short_writes >= 6
+            and self.first_beat is not None and self.last_beat is not None
+            and self.last_beat - self.ready >= 120
+            and self.last_beat - self.first_beat >= 90
+        )
+
+    def snapshot(self) -> dict:
+        def offset(ts: float | None) -> float | None:
+            return round(ts - self.started, 3) if ts is not None else None
+
+        return {
+            "result": self.outcome,
+            "initial_mode": self.mode,
+            "duration_s": offset(monotonic()),
+            "ready_s": offset(self.ready),
+            "heartbeat_rx": self.received,
+            "unmatched_heartbeats": self.ignored,
+            "normal_writes": self.normal_writes,
+            "short_writes": self.short_writes,
+            "last_heartbeat_s": offset(self.last_beat),
+            "last_rx_s": offset(self.last_rx),
+            "discovery_closed_s": offset(self.closed_discovery),
+            "last_clock_write_s": offset(self.last_clock),
+            "max_ack_write_ms": round(self.max_write_ms, 2),
+        }
+
+
 class P9SClient:
     """Persistent asyncio connection manager for ThinkHome P9S (:3030)."""
 
@@ -157,7 +221,7 @@ class P9SClient:
         discovery_window: float = DEFAULT_DISCOVERY_WINDOW_SECONDS,
         rediscover_after_failures: int = 4,
         rediscover_cooldown: float = 60.0,
-        auto_time_sync: bool = True,
+        learned_short_heartbeat: bool = False,
         control_allowed: Callable[[], bool] | None = None,
         local_now: Callable[[], datetime] = datetime.now,
         connection_factory: ConnectionFactory = _default_open_connection,
@@ -176,7 +240,11 @@ class P9SClient:
         self.discovery_window = max(0.0, discovery_window)
         self.rediscover_after_failures = max(1, rediscover_after_failures)
         self.rediscover_cooldown = max(0.0, rediscover_cooldown)
-        self._auto_time_sync = auto_time_sync
+        self._heartbeat_mode = "short" if learned_short_heartbeat else "normal"
+        self._heartbeat_stalls = 0
+        self._heartbeat_retry_after = 0.0
+        self._hb_session: _HeartbeatSession | None = None
+        self._hb_history: deque[dict] = deque(maxlen=16)
         self._control_allowed = control_allowed
         self._local_now = local_now
         self._connection_factory = connection_factory
@@ -203,9 +271,6 @@ class P9SClient:
         self._ac_refresh_timer: asyncio.TimerHandle | None = None
         self.ac_scan: ACScan | None = None
         self._last_rediscover_ts: float = -1e9
-        self._last_time_sync_mono: float = -1e9
-        self._last_clock_wall: datetime | None = None
-        self._auto_clock_busy = False
         # (tid, channel) -> list of pending (expected_on, Future[bool])
         self._pending_switch_acks: dict[
             tuple[str, int], list[tuple[bool, asyncio.Future[bool]]]
@@ -219,9 +284,41 @@ class P9SClient:
     def bind_terminals(self) -> tuple[str, ...]:
         return tuple(self._bind_terminals)
 
-    def set_auto_time_sync(self, enabled: bool) -> None:
-        """Change automatic clock writes for this gateway without interrupting its connection."""
-        self._auto_time_sync = enabled
+    def heartbeat_diagnostics(self) -> dict:
+        return {
+            "short_heartbeat": self._heartbeat_mode != "normal",
+            "mode": self._heartbeat_mode,
+            "consecutive_stalls": self._heartbeat_stalls,
+            "cooldown_s": round(max(0.0, self._heartbeat_retry_after - monotonic()), 1),
+            "current": self._hb_session.snapshot() if self._hb_session else None,
+            "recent": list(self._hb_history),
+        }
+
+    def _set_heartbeat_mode(self, mode: str) -> None:
+        previous = self._heartbeat_mode
+        self._heartbeat_mode = mode
+        self._heartbeat_stalls = 0
+        _LOGGER.info("P9S heartbeat reply host=%s: %s -> %s", self.host, previous, mode)
+        if (previous == "short") != (mode == "short"):
+            self._emit_event({"type": "heartbeat_preference", "short": mode == "short"})
+
+    def _finish_heartbeat_session(self, session: _HeartbeatSession) -> None:
+        """Change wire format only on a natural reconnect, never send a probe."""
+        if self._heartbeat_mode == "normal":
+            if monotonic() < self._heartbeat_retry_after or not session.third_beat_timeout():
+                self._heartbeat_stalls = 0
+                return
+            self._heartbeat_stalls += 1
+            if self._heartbeat_stalls >= 2:
+                self._set_heartbeat_mode("trial")
+            return
+
+        # Planned closes and sessions without an ACK attempt tell us nothing.
+        if (not session.received or session.sustained_short_replies()
+                or session.outcome in ("rescan", "stopped", "control_reconnect")):
+            return
+        self._heartbeat_retry_after = monotonic() + 30 * 60
+        self._set_heartbeat_mode("normal")
 
     def add_listener(self, cb: StateCallback) -> Callable[[], None]:
         """Register a state-update callback; returns unsubscribe callable."""
@@ -295,6 +392,8 @@ class P9SClient:
         """Force a fresh zero-sandbox RS-485 F0 discovery pass on the live session."""
         self._ac_scan_pending = ac_scan
         if self._writer is not None and not self._writer.is_closing():
+            if self._hb_session:
+                self._hb_session.outcome = "rescan"
             self._writer.close()
 
     @property
@@ -855,8 +954,8 @@ class P9SClient:
         self.state.clock_source = source
         self.state.gateway_report_after_send = False
         self.state.time_sync_count += 1
-        self._last_time_sync_mono = asyncio.get_running_loop().time()
-        self._last_clock_wall = sent_at.replace(tzinfo=None)
+        if self._hb_session:
+            self._hb_session.last_clock = monotonic()
         _LOGGER.info(
             "Sent P9S clock request (%s); K8pro screen not verified: %s",
             source,
@@ -864,40 +963,6 @@ class P9SClient:
         )
         self._notify()
         return now
-
-    async def _maybe_sync_clock(self, source: str) -> None:
-        """Coalesce automatic triggers. Never wait for an ACK on the RX loop."""
-        if (
-            not self._auto_time_sync
-            or self._auto_clock_busy
-            or not self.state.ready
-            or self._in_discovery_window
-            or self._stop_event.is_set()
-        ):
-            return
-        elapsed = asyncio.get_running_loop().time() - self._last_time_sync_mono
-        if elapsed < 5 and source != "post_discovery":
-            return
-        if source == "heartbeat":
-            # P9S's software tick can wrap 23:59:59 to 00:00:00 without
-            # advancing the date. Don't wait for the gateway's 03:20 request.
-            previous = self._last_clock_wall
-            wall = self._local_now().replace(tzinfo=None)
-            if previous is None:
-                return
-            if wall.date() != previous.date():
-                source = "date_change"
-            elif abs((wall - previous).total_seconds() - elapsed) > 5:
-                source = "wall_clock_change"
-            else:
-                return
-        self._auto_clock_busy = True
-        try:
-            await self.async_sync_time(source=source)
-        except (OSError, ValueError) as err:
-            _LOGGER.warning("Automatic P9S clock send failed (%s): %s", source, err)
-        finally:
-            self._auto_clock_busy = False
 
     async def _ensure_host_slot0_bound(self) -> str:
         """Ensure P9S slot 0 (hw_type=0x0038 host_tid) is bound before global fam=0x62 writes."""
@@ -939,8 +1004,6 @@ class P9SClient:
         )
         if wait_ack and not confirmed:
             raise TimeoutError("未收到面板显示设置回报，请核对面板")
-        if wait_ack and confirmed and item == PANEL_ITEM_TIME and enabled:
-            await self._maybe_sync_clock("display_enabled")
         return confirmed
 
     async def async_set_panel_night_mode(
@@ -1295,6 +1358,19 @@ class P9SClient:
         await self._send_raw(build_cmd0a_bind(tid_up, self._next_seq(), online=True))
 
     async def _handle_frame(self, frame: Frame5A) -> list[dict]:
+        session = self._hb_session
+        received = monotonic()
+        if session:
+            session.last_rx = received
+        if frame.cmd == 0x04:
+            cid = frame.data[:8].hex().upper()
+            if len(frame.data) < 8 or cid != self.state.coord_id or (
+                self.expected_coord_id and cid != self.expected_coord_id
+            ):
+                if session:
+                    session.ignored += 1
+                _LOGGER.debug("Ignored unmatched P9S heartbeat host=%s bytes=%d", self.host, len(frame.data))
+                return []
         if _LOGGER.isEnabledFor(logging.DEBUG):
             d = frame.data
             if frame.cmd == 0x90 and len(d) >= 13:
@@ -1336,14 +1412,35 @@ class P9SClient:
                     d.hex().upper(),
                 )
 
-        # Answer P9S 20.1s heartbeat immediately to prevent USR-WIFI232 watchdog reboot
+        # Exactly one reply per matching heartbeat. A failed write must reach
+        # the session loop instead of marking this connection healthy.
         if frame.cmd == 0x04:
+            if session:
+                session.received += 1
+                if session.first_beat is None:
+                    session.first_beat = received
+                session.last_beat = received
+            short = self._heartbeat_mode != "normal"
+            seq = self._next_seq()
+            ack = build_cmd16_heartbeat_ack(seq, short=short)
             try:
-                seq = self._next_seq()
-                await self._send_raw(build_cmd16_heartbeat_ack(seq))
-                _LOGGER.debug("P9S TX cmd=0x16 seq=0x%02X host=%s", seq, self.host)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("Failed to send CMD 0x16 heartbeat ACK host=%s: %r", self.host, err)
+                await self._send_raw(ack)
+            except OSError:
+                if session and session.outcome == "connected":
+                    session.outcome = "heartbeat_write_failed"
+                raise
+            elapsed_ms = (monotonic() - received) * 1000
+            if session:
+                if short:
+                    session.short_writes += 1
+                    if (self._heartbeat_mode == "trial" and session.outcome == "connected"
+                            and session.sustained_short_replies()):
+                        self._set_heartbeat_mode("short")
+                else:
+                    session.normal_writes += 1
+                session.max_write_ms = max(session.max_write_ms, elapsed_ms)
+            _LOGGER.debug("P9S TX cmd=0x16 seq=0x%02X host=%s bytes=%d write_ms=%.2f",
+                          seq, self.host, len(ack), elapsed_ms)
 
         events = self.state.apply_frame(frame)
         # Downlink traffic can postpone the next heartbeat. Only an actual
@@ -1353,11 +1450,10 @@ class P9SClient:
         if self.ac_scan is not None and frame.cmd == 0x90 and frame.data[11:12] == b"\x81":
             for event in events:
                 self.ac_scan.observe(event)
-        if frame.cmd == 0x04 and frame.data[:8].hex().upper() == self.state.coord_id:
-            self._last_live_signal = self._last_heartbeat = monotonic()
+        if frame.cmd == 0x04:
+            self._last_live_signal = self._last_heartbeat = received
             if self.ac_scan is not None:
                 self.ac_scan.heartbeat()
-            await self._maybe_sync_clock("heartbeat")
         for ev in events:
             if ev.get("type") == "discovered":
                 try:
@@ -1365,9 +1461,8 @@ class P9SClient:
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug("Failed auto-binding discovered tid %s: %s", ev["tid"], err)
             elif ev.get("type") == "time_request":
-                # This is the sample taken BEFORE our reply, not its ACK.
+                # Keep gateway samples for diagnostics without writing the clock.
                 self.state.record_gateway_clock(self._local_now())
-                await self._maybe_sync_clock("gateway_request")
             elif ev.get("type") == "switch":
                 key = (ev["tid"], ev["channel"])
                 actual_on = bool(ev["on"])
@@ -1444,10 +1539,20 @@ class P9SClient:
                 return False
             if not chunk:
                 raise ConnectionError("P9S peer closed connection")
+            matched = False
             for frame in parser.feed(chunk):
+                if stop_on_cmd == 0x03 and not matched:
+                    # Never bind terminals or reply to an unverified connection.
+                    if frame.cmd != 0x03 or len(frame.data) < 10:
+                        continue
                 await self._handle_frame(frame)
-                if stop_on_cmd is not None and frame.cmd == stop_on_cmd:
-                    return True
+                if frame.cmd == stop_on_cmd:
+                    if self.expected_coord_id and self.state.coord_id != self.expected_coord_id:
+                        return True  # caller handles mismatched gateway
+                    matched = True
+            # feed() consumed the entire chunk, including any following heartbeat.
+            if matched:
+                return True
         return False
 
     async def _try_rediscover_host(self, *, force: bool = False) -> bool:
@@ -1515,6 +1620,7 @@ class P9SClient:
             timeout=5.0,
         )
         self._writer = writer
+        session = self._hb_session = _HeartbeatSession(monotonic(), mode=self._heartbeat_mode)
         self._last_heartbeat = None
         self._last_live_signal = None
         self._session_bound.clear()
@@ -1541,22 +1647,21 @@ class P9SClient:
                         build_cmdfe_discovery(cid, enable=False, seq=self._next_seq())
                     )
                     discovery_opened = False
+                    session.closed_discovery = monotonic()
                     _LOGGER.info(
                         "Live zero-sandbox discovery window finished (coord=%s, discovered=%d)",
                         cid,
                         len(self.state.discovered_terminals),
                     )
                 except Exception:  # noqa: BLE001
-                    _LOGGER.warning("Failed to close P9S discovery; skipping clock send")
+                    _LOGGER.warning("Failed to close P9S discovery; reconnecting")
+                    session.outcome = "discovery_close_failed"
                     writer.close()  # reconnect rather than leaving the session stuck in discovery
                     return
             self._in_discovery_window = False
             if scan is not None:
                 scan.finish(interrupted=discovery_opened)
                 self._notify()
-            # Sync wall clock AFTER the ~35s F0 bus sweep finishes so CMD 0x08 sub 3 never
-            # interrupts P9S's initial 0x1F K8pro config dump!
-            await self._maybe_sync_clock("post_discovery")
 
         try:
             # Step 1: CMD 0x02 auth challenge -> wait CMD 0x03
@@ -1624,6 +1729,7 @@ class P9SClient:
             )
 
             self._last_live_signal = monotonic()
+            session.ready = self._last_live_signal
             self.state.ready = True
             self._session_was_ready = True
             self._ready_event.set()
@@ -1640,14 +1746,28 @@ class P9SClient:
                 try:
                     chunk = await asyncio.wait_for(reader.read(4096), timeout=self.read_timeout)
                 except asyncio.TimeoutError as err:
+                    session.outcome = "read_timeout"
                     raise TimeoutError(
                         f"No traffic/heartbeat from P9S for {self.read_timeout}s"
                     ) from err
                 if not chunk:
+                    if session.outcome == "connected":
+                        session.outcome = "peer_closed"
                     raise ConnectionError("P9S TCP peer closed")
                 for frame in parser.feed(chunk):
                     await self._handle_frame(frame)
+        except Exception as err:
+            if session.outcome == "connected":
+                session.outcome = type(err).__name__
+            raise
         finally:
+            if self._stop_event.is_set():
+                session.outcome = "stopped"
+            elif self._reconnect_for_control:
+                session.outcome = "control_reconnect"
+            self._hb_history.append(session.snapshot())
+            self._finish_heartbeat_session(session)
+            self._hb_session = None
             self.state.ready = False
             self._ready_event.clear()
             if self.ac_scan is not None and self.ac_scan.targets:

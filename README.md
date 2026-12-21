@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.3--beta.3-blue.svg" alt="Version 0.7.3b3" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.3--beta.6-blue.svg" alt="Version 0.7.3b6" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
@@ -75,7 +75,7 @@
   <img src="assets/showcase_k8pro.png" alt="v0.7.0 K8pro 墙面面板与 P9S 主机控制界面" width="100%" />
 </p>
 
-- **自动 + 手动校时**：扫描结束、网关请求时间、通过 HA 开启时间显示并收到开关回报后，向 P9S 发送 HA 本地时间。网关心跳还会检查跨日和 HA 本地时间跳变，仅在需要时补发。不会自动切换面板显示或改动时区。
+- **仅手动校时**。从 `0.7.3b5` 起，所有网关停止自动校时，升级后原来的自动校时设置不再生效。网关上报的时间仍用于诊断。
   - 可在 P9S 主机页面点「同步面板时间」。按钮只表示向网关发送指令，**不代表面板已校准**。请对照手机检查墙上时钟，不要通过修改 HA 时区来补偿单块面板的误差。
   - 按钮属性和诊断文件中，`clock_sent_at` 是最近发送时间，`clock_source` 是触发来源，`last_time_sync`（诊断中为 `last_time_sync_iso`）为下发的目标时间。调用 `sync_time` 时带偏移量的时间会转换至 HA 时区。
   - `gateway_report_at` 是最近一次收到网关时间的时刻，`gateway_offset_seconds` 是当时网关相对 HA 的秒差（正值为快，无效日期为未知）。`gateway_report_prior_send_at` 保留收到样本前的最近发送时刻，`gateway_report_after_send` 表示样本是否晚于最新发送。它们不是确认帧。面板没有已验证的时间回读，`panel_clock_status` 为 `no_readback`。
@@ -171,7 +171,9 @@
   - 集成选项中的「空调分区延长扫描」会主动重连一次，将该次总线发现时间延长到 90 秒。使用设备页按钮无需勾选此项。
   - 诊断文件里，`terminals` 下的 `ac_routes` 是本次加载插件以来见过的空调路号，`ac_routes_last_session` 只统计最近一次连接收到的路号。刚重连时列表可能还不完整。`ac_last_da_report` 保留最近收到的空调控制器 DA 报文参数和时间，空值只表示没收到这类报文。
 - **控制前检查连接**。连续 27 秒没有收到网关心跳或已绑定终端的有效状态时，控制前先重连并核对网关身份。最多等待 12 秒，超时取消本次请求。已经发出的指令即使没有回执也不会自动重发。
-- **多网关周期断线**。按日志中的 `host` 核对掉线设备。可在单台网关配置中临时关闭「自动向此网关同步时间」，比较相同时间段内的重连次数。默认开启，关闭期间仍会应答心跳，也可手动校时。若无改善请恢复原设置。
+- **心跳应答自动适配**。从 `0.7.3b6` 起无需设置。每台网关先用常规应答。连续两次在第三次心跳后静默超时，插件会在下次重连时试用短帧。每次心跳只回复一次，无需重启或重新添加网关。
+  - 同一次连接至少应答 6 次，且就绪 120 秒后仍有心跳，才会为这台网关记住短帧。若短帧连接提前异常断开，自动恢复常规应答，30 分钟内不再尝试。旧版手动开关不再生效。
+  - 如仍频繁断线，请下载诊断信息。`gateway.heartbeat_sessions` 包含当前策略、最近 16 次连接的心跳收发和断线原因。写入次数仅表示本地发送成功，短帧对现场设备的效果仍待验证。
 
 ## 微信交流群与反馈
 

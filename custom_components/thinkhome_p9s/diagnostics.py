@@ -154,6 +154,7 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
             "rx_frame_count": st.rx_frame_count,
             "rx_cmd90_count": st.rx_cmd90_count,
             "heartbeat_count": st.heartbeat_count,
+            "heartbeat_sessions": client.heartbeat_diagnostics(),
             "seconds_since_heartbeat": client.heartbeat_age,
             "silent_seconds": client.silent_seconds,
             "control_reconnects": client.control_reconnects,

@@ -196,9 +196,13 @@ def build_cmd0a_bind(tid_hex: str, seq: int = 3, *, online: bool = True) -> byte
     return build_5a(seq, 0x0A, tid + b"\x00\x00" + (b"\x01" if online else b"\x00"))
 
 
-def build_cmd16_heartbeat_ack(seq: int) -> bytes:
-    """CMD 0x16: Heartbeat ACK (DATA=0xE9) in response to P9S CMD 0x04."""
-    return build_5a(seq, 0x16, b"\xe9")
+def build_cmd16_heartbeat_ack(seq: int, *, short: bool = False) -> bytes:
+    """Both forms put E9 immediately after CMD16 on FW 1.29.1.
+
+    In the short form E9 is the checksum. Keep the field-tested data
+    byte plus checksum 00 by default. The client adapts per gateway.
+    """
+    return build_5a(seq, 0x16, b"" if short else b"\xe9")
 
 
 def build_cmdfe_discovery(

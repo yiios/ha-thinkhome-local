@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - lightweight offline unit test stubs
 from .client import P9SClient
 from .const import (
     CONF_AC_SCAN_ONCE,
-    CONF_AUTO_TIME_SYNC,
+    CONF_SHORT_ACK_COORD,
     CONF_COORD_ID,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
@@ -441,7 +441,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         port=port,
         expected_coord_id=coord_id or None,
         on_host_changed=_on_host_changed,
-        auto_time_sync=bool(entry.options.get(CONF_AUTO_TIME_SYNC, True)),
+        learned_short_heartbeat=bool(coord_id and entry.data.get(CONF_SHORT_ACK_COORD) == coord_id),
         control_allowed=lambda: not entry.options.get(CONF_READ_ONLY, False),
         local_now=dt_util.now,
     )
@@ -474,7 +474,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     def _on_p9s_event(ev: dict[str, Any]) -> None:
         ev_type = ev.get("type")
-        if ev_type == "panel_button_press":
+        if ev_type == "heartbeat_preference" and coord_id:
+            # Store only a proven preference, bound to gateway identity, never its IP.
+            data = dict(entry.data)
+            if ev["short"]:
+                data[CONF_SHORT_ACK_COORD] = coord_id
+            else:
+                data.pop(CONF_SHORT_ACK_COORD, None)
+            if data != entry.data:
+                hass.config_entries.async_update_entry(entry, data=data)
+        elif ev_type == "panel_button_press":
             hass.bus.async_fire(
                 EVENT_PANEL_BUTTON_PRESS,
                 {
@@ -510,7 +519,6 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         return
 
     runtime.read_only = bool(entry.options.get(CONF_READ_ONLY, False))
-    runtime.client.set_auto_time_sync(bool(entry.options.get(CONF_AUTO_TIME_SYNC, True)))
     ac_scan = bool(entry.options.get(CONF_AC_SCAN_ONCE, False))
     if ac_scan or entry.options.get(CONF_RESCAN_NOW, False):
         _LOGGER.info("Triggering immediate live P9S RS-485 re-scan for %s", runtime.client.host)

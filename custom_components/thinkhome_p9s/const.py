@@ -15,12 +15,12 @@ CONTROL_READY_TIMEOUT = 12.0
 DEFAULT_DISCOVERY_SCAN_SECONDS = 30.0
 DEFAULT_DISCOVERY_POST_SECONDS = 10.0
 
-# ConfigEntry data keys (minimal gateway identity only — devices are discovered live from P9S)
+# Gateway identity and learned protocol preference. Devices are discovered live.
+CONF_SHORT_ACK_COORD = "short_ack_coord"
 CONF_COORD_ID = "coord_id"
 CONF_SUBNET = "subnet"
 
 # ConfigEntry options keys
-CONF_AUTO_TIME_SYNC = "auto_time_sync"
 CONF_READ_ONLY = "read_only"
 CONF_RESCAN_NOW = "rescan_now"
 CONF_AC_SCAN_ONCE = "ac_scan_once"
