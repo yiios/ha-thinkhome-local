@@ -261,11 +261,21 @@ class ThinkHomeDimmerLight(ThinkHomeEntity, LightEntity):
         try:
             bri_255 = kwargs.get(ATTR_BRIGHTNESS)
             cct = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+            term = self._runtime.terminals.get(self._tid)
+            is_p4dc = term is not None and term.hw_type == HW_TYPE_P4DC
             if bri_255 is not None:
                 pct = max(1, min(100, int(round(float(bri_255) * 100 / 255))))
+                if is_p4dc and bri_255 == 0:
+                    pct = 0
                 await self._client.async_set_dimmer_brightness(self._tid, self._channel, pct, wait_ack=False)
             elif cct is None:
-                await self._client.async_set_dimmer_brightness(self._tid, self._channel, 0xFF, wait_ack=False)
+                # A 0xFF echo gives no actual brightness. For P4DC use the
+                # same absolute percentage as the slider on this channel.
+                level = 0xFF
+                if is_p4dc:
+                    dm = self._dimmer()
+                    level = dm.last_nonzero_pct if dm and dm.last_nonzero_pct else 100
+                await self._client.async_set_dimmer_brightness(self._tid, self._channel, level, wait_ack=False)
             if cct is not None:
                 await self._client.async_set_dimmer_cct(self._tid, self._channel, int(cct), wait_ack=False)
         except ConnectionError as err:

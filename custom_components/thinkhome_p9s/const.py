@@ -28,6 +28,7 @@ CONF_AC_SCAN_ONCE = "ac_scan_once"
 PLATFORMS: tuple[str, ...] = (
     "binary_sensor",
     "light",
+    "number",
     "switch",
     "sensor",
     "climate",

@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.3--beta.6-blue.svg" alt="Version 0.7.3b6" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.3--beta.7-blue.svg" alt="Version 0.7.3b7" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
@@ -165,7 +165,7 @@
 
 ## 调光灯与空调排查
 
-- **P4DC 只显示开关**。找到对应设备下的「调光灯 CH1–CH4」，在开发者工具的状态页确认 `supported_color_modes` 包含 `brightness`。同一网关下的「灯控 CH」可能只支持开关。要在仪表盘常驻滑块，可编辑磁贴卡片，在「功能」中添加「灯光亮度」。
+- **P4DC 调光**。在 P4DC 设备页的「控制」下拖动「亮度 CH1–CH4」滑块。0% 关灯，1–100% 设置对应通道的亮度。原有「调光灯 CH1–CH4」仍可用，直接开灯时恢复该路本次加载以来最后一次上报的非零亮度。没有记录时使用 100%。如仍无法点亮，请记录通道、操作时间、滑块数值和灯具实际反应。
 - **更换中央空调室内机**。先用线控器改变设温，看 HA 里哪个分区同步变化。仍找不到时，在网关设备页点「配置 → 重新发现空调分区」，约 90 秒后看「诊断 → 空调分区扫描」。收到空调有效状态后才会出现按钮。它只在当前连接上刷新已上报的空调控制器，新增有效分区，保留原分区及设置。无法给内机对码或分配集控地址。
   - 「收到」统计本轮有效分区，「新增」只计算之前未知的分区。中途断线会显示「扫描中断」，已发现的分区保留。扫描结束后新上报的分区仍会加入 HA。诊断文件的 `ac_scan` 结果保留至下一轮扫描或集成重载。
   - 集成选项中的「空调分区延长扫描」会主动重连一次，将该次总线发现时间延长到 90 秒。使用设备页按钮无需勾选此项。

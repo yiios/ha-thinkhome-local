@@ -931,6 +931,7 @@ class DimmerState:
     brightness: int | None = None  # 0..100
     cct_kelvin: int | None = None  # 2700..6500
     mode: int | None = None
+    last_nonzero_pct: int | None = None
 
 
 @dataclass
@@ -1552,6 +1553,8 @@ class P9SStateStore:
                     lv = min(100, val)
                     dm.brightness = lv
                     dm.on = lv > 0
+                    if 1 <= val <= 100:
+                        dm.last_nonzero_pct = val
             elif op in (DIM_OP_CCT, DIM_OP_AUX_CCT, 0xA0) and len(attr) >= 5:
                 val = (attr[3] << 8) | attr[4]
                 dm.cct_kelvin = val

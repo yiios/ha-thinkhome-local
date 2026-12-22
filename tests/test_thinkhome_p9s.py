@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.3b6).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.3b7).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -161,6 +161,17 @@ def _install_ha_stubs() -> None:
 
     ha_light.ColorMode = ColorMode
     ha_light.LightEntity = LightEntity
+
+    ha_number = mkmod("homeassistant.components.number")
+
+    class NumberMode(str, Enum):
+        SLIDER = "slider"
+
+    class NumberEntity(Entity):
+        pass
+
+    ha_number.NumberMode = NumberMode
+    ha_number.NumberEntity = NumberEntity
 
     ha_sw = mkmod("homeassistant.components.switch")
 
@@ -1808,6 +1819,105 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lights), 8)
         self.assertEqual(lights[4].brightness, 255)
         self.assertEqual(lights[3].brightness, 0)
+
+    async def test_p4dc_direct_sliders_and_on_restore_each_channel(self):
+        from unittest.mock import AsyncMock
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, light, number
+        from custom_components.thinkhome_p9s.const import PLATFORMS
+        from homeassistant.exceptions import HomeAssistantError
+
+        self.assertIn("number", PLATFORMS)
+        client = P9SClient("192.0.2.1")
+        client.state.connected = client.state.ready = True
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        client._send_raw = AsyncMock()
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        hass = types.SimpleNamespace(data={DOMAIN: {"test": runtime}})
+        cleanup, sliders, lights = [], [], []
+        entry = types.SimpleNamespace(entry_id="test", async_on_unload=cleanup.append)
+        await number.async_setup_entry(hass, entry, sliders.extend)
+        await light.async_setup_entry(hass, entry, lights.extend)
+        parser = StreamParser5A()
+        t1, t2 = "041BE90000000001", "041BE90000000002"
+        client._session_bound.update((t1, t2))
+
+        async def report(tid, cmd, data):
+            await client._handle_frame(parser.feed(build_5a(0, cmd, bytes.fromhex(tid + data)))[0])
+
+        def check_tx(tid, ch, pct):
+            client._send_raw.assert_awaited_once()
+            tx, = parser.feed(client._send_raw.call_args.args[0])
+            self.assertEqual(tx.cmd, 0x10)
+            self.assertEqual(tx.data[1:9], bytes.fromhex(tid))
+            self.assertEqual(tx.data[14:], bytes([0x12, 0, 0, ch, 0, 0, 0, pct]))
+            client._send_raw.reset_mock()
+
+        await report(t1, 0x90, "FFFE01811200000400000025")
+        self.assertFalse(sliders)
+        for tid in (t1, t1, t2):
+            await report(tid, 7, "000506001801071801")
+        self.assertEqual(len(sliders), 8)
+        self.assertEqual(len({s._attr_unique_id for s in sliders}), 8)
+        ch4 = next(e for e in lights if e._tid == t1 and e._channel == 4)
+        self.assertEqual(sliders[3].native_value, 37)
+        self.assertIsNone(sliders[7].native_value)
+        for s in sliders:
+            self.assertEqual(s._attr_mode, number.NumberMode.SLIDER)
+            self.assertEqual((s._attr_native_min_value, s._attr_native_max_value, s._attr_native_step), (0, 100, 1))
+            self.assertEqual(s._attr_native_unit_of_measurement, "%")
+        for ch in range(1, 5):
+            for pct in (0, 1, 50, 100):
+                await sliders[ch-1].async_set_native_value(pct)
+                check_tx(t1, ch, pct)
+        # Writes alone must not overwrite confirmed state or the restore value.
+        self.assertEqual(sliders[3].native_value, 37)
+        await ch4.async_turn_off()
+        check_tx(t1, 4, 0)
+        await report(t1, 0x90, "FFFE01111200000400000000")
+        self.assertEqual(sliders[3].native_value, 0)
+        await ch4.async_turn_on()
+        check_tx(t1, 4, 37)
+        await report(t1, 0x90, "FFFE01811200000400000025")
+        self.assertTrue(ch4.is_on)
+        self.assertEqual(ch4.brightness, 94)
+        self.assertEqual(sliders[3].native_value, 37)
+        await ch4.async_turn_on(brightness=128)
+        check_tx(t1, 4, 50)
+        await report(t1, 0x90, "FFFE01111200000400000032")
+        self.assertEqual(sliders[3].native_value, 50)
+        await ch4.async_turn_on(brightness=0)
+        check_tx(t1, 4, 0)
+        for entity in lights:
+            if entity is not ch4:
+                await entity.async_turn_on()
+                check_tx(entity._tid, entity._channel, 100)
+        for invalid in (-1, 101):
+            with self.assertRaises(HomeAssistantError):
+                await sliders[3].async_set_native_value(invalid)
+        runtime.read_only = True
+        with self.assertRaises(HomeAssistantError):
+            await sliders[3].async_set_native_value(60)
+        client._send_raw.assert_not_awaited()
+        for unsubscribe in cleanup:
+            unsubscribe()
+
+    async def test_other_dimmer_keeps_existing_on_command_without_p4dc_sliders(self):
+        from unittest.mock import AsyncMock
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, light, number
+        from custom_components.thinkhome_p9s.const import HW_TYPE_DIMMER_4CH
+
+        tid = "041BE90000000003"
+        client = P9SClient("192.0.2.1")
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        client.state._ensure_discovered(tid).hw_type = HW_TYPE_DIMMER_4CH
+        client.async_set_dimmer_brightness = AsyncMock()
+        sliders = []
+        await number.async_setup_entry(
+            types.SimpleNamespace(data={DOMAIN: {"test": runtime}}),
+            types.SimpleNamespace(entry_id="test", async_on_unload=lambda fn: None), sliders.extend)
+        self.assertFalse(sliders)
+        await light.ThinkHomeDimmerLight(runtime, tid, 1).async_turn_on()
+        client.async_set_dimmer_brightness.assert_awaited_once_with(tid, 1, 0xFF, wait_ack=False)
 
     async def test_legacy_auto_clock_option_cannot_reenable_clock_writes(self) -> None:
         from unittest.mock import AsyncMock
