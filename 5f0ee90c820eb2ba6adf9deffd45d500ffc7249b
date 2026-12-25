@@ -1,0 +1,134 @@
+tests/test_gateway_discovery.py
+  adb50dc8f232a315 1-537
+README.md
+  adb50dc8f232a315 10,33,59-61,63,374-391,393
+custom_components/thinkhome_p9s/strings.json
+  adb50dc8f232a315 5-9,11-14,17-46,50-51,53,57-83,85,87-106,108-109,111-114,117-123,125-128,131-139,150-167,170-178
+tools/check_gateway_flow.py
+  adb50dc8f232a315 1-241
+custom_components/thinkhome_p9s/client.py
+  adb50dc8f232a315 149,249,270-271,2296,2300-2301,2325-2330,2332-2343,2346-2352,2354-2356,2362-2365
+custom_components/thinkhome_p9s/discovery.py
+  adb50dc8f232a315 22,24,44,63-64,66-68,133-135,146-147,151-394,408,410-412,414-416,418,420-422,424
+tests/test_thinkhome_p9s.py
+  adb50dc8f232a315 78-83,90-91,93-94,105-106,108-109,772,1749-1750,1752-1762,1798
+custom_components/thinkhome_p9s/config_flow.py
+  adb50dc8f232a315 2,5-7,15-16,27-34,37-49,52-104,107-129,131-136,138-139,141-160,162-174,177-225,227-247,249-299,301-304,307-309,311-347,349-374,376-381,383-406,409-430,433-473,475-504,506-557,560-561,577-581,587-591,605,609-638
+tests/test_gateway_bounds.py
+  adb50dc8f232a315 196-198,203-205,208
+custom_components/thinkhome_p9s/socket_repair.py
+  adb50dc8f232a315 1-168
+custom_components/thinkhome_p9s/translations/zh-Hans.json
+  adb50dc8f232a315 5-9,11-14,17-46,50-51,53,57-83,85-100,103-108,111-114,117-122,125-128,131-139,150-151,153-167,170-178
+custom_components/thinkhome_p9s/translations/en.json
+  adb50dc8f232a315 5-9,11-14,17-46,50-51,53,57-83,85,87-106,108-109,111-114,117-123,125-128,131-139,150-167,170-178
+custom_components/thinkhome_p9s/protocol.py
+  adb50dc8f232a315 13,1498-1503,1505,1507-1509,1512,1514-1522
+tests/test_socket_repair.py
+  adb50dc8f232a315 1-430
+custom_components/thinkhome_p9s/manifest.json
+  adb50dc8f232a315 10
+custom_components/thinkhome_p9s/__init__.py
+  adb50dc8f232a315 8,14,24,980-1056,1058-1066,1076-1087,1094-1095,1221-1231
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "5f0ee90c820eb2ba6adf9deffd45d500ffc7249b",
+  "prompts": {
+    "adb50dc8f232a315": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a882-9862-77b0-b30b-929831b06188",
+        "model": "ccs-openai/gpt-6.3-astra"
+      },
+      "human_author": "yiios",
+      "messages": [],
+      "total_additions": 2998,
+      "total_deletions": 466,
+      "accepted_lines": 2881,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "tools/check_gateway_flow.py": {
+          "additions": 253,
+          "deletions": 12,
+          "accepted_lines": 241
+        },
+        "custom_components/thinkhome_p9s/translations/zh-Hans.json": {
+          "additions": 144,
+          "deletions": 21,
+          "accepted_lines": 144
+        },
+        "tests/test_gateway_discovery.py": {
+          "additions": 537,
+          "accepted_lines": 537
+        },
+        "custom_components/thinkhome_p9s/discovery.py": {
+          "additions": 272,
+          "deletions": 66,
+          "accepted_lines": 272
+        },
+        "README.md": {
+          "additions": 27,
+          "deletions": 6,
+          "accepted_lines": 27
+        },
+        "custom_components/thinkhome_p9s/translations/en.json": {
+          "additions": 145,
+          "deletions": 22,
+          "accepted_lines": 145
+        },
+        "custom_components/thinkhome_p9s/__init__.py": {
+          "additions": 114,
+          "deletions": 24,
+          "accepted_lines": 114
+        },
+        "custom_components/thinkhome_p9s/config_flow.py": {
+          "additions": 648,
+          "deletions": 212,
+          "accepted_lines": 559
+        },
+        "tests/test_socket_repair.py": {
+          "additions": 443,
+          "deletions": 13,
+          "accepted_lines": 430
+        },
+        "custom_components/thinkhome_p9s/socket_repair.py": {
+          "additions": 171,
+          "deletions": 3,
+          "accepted_lines": 168
+        },
+        "custom_components/thinkhome_p9s/manifest.json": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/strings.json": {
+          "additions": 145,
+          "deletions": 22,
+          "accepted_lines": 145
+        },
+        "tests/test_thinkhome_p9s.py": {
+          "additions": 31,
+          "deletions": 27,
+          "accepted_lines": 31
+        },
+        "custom_components/thinkhome_p9s/protocol.py": {
+          "additions": 21,
+          "deletions": 9,
+          "accepted_lines": 21
+        },
+        "custom_components/thinkhome_p9s/client.py": {
+          "additions": 39,
+          "deletions": 25,
+          "accepted_lines": 39
+        },
+        "tests/test_gateway_bounds.py": {
+          "additions": 7,
+          "deletions": 3,
+          "accepted_lines": 7
+        }
+      }
+    }
+  }
+}
