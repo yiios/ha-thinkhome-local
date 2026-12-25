@@ -193,15 +193,19 @@ class TestGatewaySetupRollback(unittest.IsolatedAsyncioTestCase):
 
     async def test_gateway_title_upgrade_and_dhcp(self):
         self.entry.title = "ThinkHome P9S (192.0.2.10 · 8880)"
-        self.hass.config_entries.async_update_entry = lambda entry, **kw: vars(entry).update(kw)
+        from custom_components.thinkhome_p9s.discovery import DiscoveredGateway
+        self.hass.config_entries.async_get_entry = lambda key: self.entry
+        self.hass.config_entries.async_update_entry = lambda entry, **kw: vars(entry).update(kw) is None
         await self.pkg.async_setup_entry(self.hass, self.entry)
         self.addAsyncCleanup(self.client.stop)
         self.assertEqual(self.entry.title, "ThinkHome Local (192.0.2.10 · 8880)")
         move = self.factory.call_args.kwargs["on_host_changed"]
-        move("192.0.2.11")
+        def endpoint(host):
+            return DiscoveredGateway(host, 3030, self.entry.data["coord_id"], "tcp3030", 1)
+        self.assertTrue(move(("192.0.2.10", 3030), endpoint("192.0.2.11")))
         self.assertEqual(self.entry.title, "ThinkHome Local (192.0.2.11 · 8880)")
         self.entry.title = "ThinkHome P9S (书房)"
-        move("192.0.2.12")
+        self.assertTrue(move(("192.0.2.11", 3030), endpoint("192.0.2.12")))
         self.assertEqual(self.entry.data["host"], "192.0.2.12")
         self.assertEqual(self.entry.title, "ThinkHome P9S (书房)")
 

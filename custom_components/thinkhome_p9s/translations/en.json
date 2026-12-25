@@ -2,44 +2,141 @@
   "config": {
     "step": {
       "user": {
-        "title": "Add ThinkHome Local Gateway",
-        "description": "Connect locally to a ThinkHome gateway (TCP 3030). Devices are discovered automatically after connection.",
+        "title": "Add a ThinkHome gateway"
+      },
+      "announced": {
+        "title": "Gateway found, connection unverified",
+        "description": "The gateway ending in **{suffix}** announced **{host}**. Verify it in [network settings](http://{host}/CN/app_config.html). If you already enabled 3030, recheck this gateway. A module check is offered only for an eligible address that refused the connection.",
         "menu_options": {
-          "scan_lan": "Scan LAN for ThinkHome gateways (Recommended)",
-          "manual": "Enter gateway IP address manually"
+          "recheck": "Recheck this gateway",
+          "module": "Check module settings with permission",
+          "retry": "Search again",
+          "manual": "Advanced · Enter address"
         }
       },
-      "scan_lan": {
-        "title": "Scan LAN for ThinkHome gateways",
-        "description": "Scans the local /24 subnet via passive UDP 1011 + multi-round TCP 3030 handshake (~2-15s). Devices appear automatically once connected.",
-        "data": {
-          "subnet": "LAN /24 Subnet Prefix (e.g. 192.168.0)",
-          "port": "TCP Port"
+      "not_found": {
+        "title": "Gateway discovery",
+        "description": "No new gateway responded. Check that the gateway and Home Assistant are on the same home network.",
+        "menu_options": {
+          "retry": "Search again",
+          "manual": "Advanced · Enter address"
+        }
+      },
+      "unavailable": {
+        "title": "Gateway discovery",
+        "description": "Announcements are unavailable and no new gateway was verified. Check the HA network interface and UDP port 1011.",
+        "menu_options": {
+          "retry": "Search again",
+          "manual": "Advanced · Enter address"
+        }
+      },
+      "configured": {
+        "title": "Gateway discovery",
+        "description": "Existing gateways were left unchanged. No new gateway was found. Use the options of an offline gateway to repair its address.",
+        "menu_options": {
+          "retry": "Search again",
+          "manual": "Advanced · Enter address"
+        }
+      },
+      "conflict": {
+        "title": "Gateway discovery",
+        "description": "Conflicting gateway IDs or addresses. HA did not add a gateway. Check the module settings if you submitted changes.",
+        "menu_options": {
+          "retry": "Search again",
+          "manual": "Advanced · Enter address"
         }
       },
       "select_gateway": {
-        "title": "Select ThinkHome Gateway",
-        "description": "Multiple ThinkHome gateways were found on your LAN. Choose which one to add.",
+        "title": "Confirm the gateway",
+        "description": "Multiple gateways were found or discovery was incomplete. Check the address and the last digits of the gateway ID.",
         "data": {
-          "host": "Discovered Gateway"
+          "host": "Gateway"
         }
       },
       "manual": {
-        "title": "Connect to a ThinkHome Gateway",
-        "description": "Enter your gateway IP address (~2s handshake). All lighting, breaker, sensor, AC, floor-heating, and curtain devices are discovered automatically.",
+        "title": "Enter a known gateway address",
         "data": {
-          "host": "Gateway IP Address",
-          "port": "TCP Port"
+          "host": "Gateway LAN IP",
+          "port": "TCP port"
         }
+      },
+      "assist": {
+        "title": "The gateway refused port 3030",
+        "description": "Verify **{host}** in [network settings](http://{host}/CN/app_config.html). If you have already set TCP Server 3030, submit to recheck.\n\nSelect the module check below for assisted setup. The next step only reads settings. Changes need separate confirmation.",
+        "data": {
+          "host": "Gateway LAN IP",
+          "port": "TCP port",
+          "module_repair": "Check module settings with permission"
+        }
+      },
+      "module": {
+        "title": "Authorize a settings check",
+        "description": "Independently verify **{host}** before entering its admin credentials. The device uses unencrypted HTTP. Credentials travel in clear text on the LAN. Only proceed on a trusted home network.\n\nThis step reads settings for review. The integration never stores the password on disk. The preview expires after 2 minutes.",
+        "data": {
+          "confirm_host": "Confirm gateway IP",
+          "username": "Module username",
+          "password": "Module password"
+        }
+      },
+      "module_confirm": {
+        "title": "Confirm local access",
+        "description": "Socket A on **{host}** is configured to connect to **{cloud}:4196**. This will replace that connection with **TCP Server 3030**. Other devices on your LAN may reach the new listener.\n\nSocket B settings ({b_protocol} {b_host}:{b_port}) and serial settings will be preserved. The integration backs up network settings first and rechecks afterwards. No automatic restart or rollback. Confirm you can restore the original settings in the admin page.",
+        "data": {
+          "apply": "I manage this device and authorize the backup and Socket A change"
+        }
+      },
+      "module_result": {
+        "title": "Settings verified, waiting for connection",
+        "description": "TCP Server 3030 was read back, but the gateway did not complete verification. If required and safe to interrupt, restart the module in [device management](http://{host}/CN/management.html). Do not factory reset.\n\nTo restore, set Socket A to TCP Client at **{cloud}:4196** in [network settings](http://{host}/CN/app_config.html). Backup in your HA config directory under `.storage/thinkhome_p9s.socket_backup.{host}`.\n\nSubmit to recheck port 3030 without writing again."
+      },
+      "module_uncertain": {
+        "title": "Could not confirm the change",
+        "description": "One submission was attempted. Check both sockets in the admin page before any further changes.\n\nTo restore, set Socket A to TCP Client at **{cloud}:4196** in [network settings](http://{host}/CN/app_config.html). Backup in your HA config directory under `.storage/thinkhome_p9s.socket_backup.{host}`.\n\nSubmit to recheck port 3030 without writing again."
+      },
+      "address": {
+        "title": "Enter an address or keep listening",
+        "description": "No new gateway responded during the first scan. Enter its IP if known, even if port 3030 is still closed. Leave the IP blank and submit to continue listening for announcements for up to 5 minutes in total.",
+        "data": {
+          "host": "Gateway LAN IP",
+          "port": "TCP port"
+        }
+      },
+      "connection": {
+        "title": "Gateway verification pending",
+        "description": "Check the IP, port, network and existing HA entries for **{host}**. You can also review the [network settings](http://{host}/CN/app_config.html).\n\nAssisted changes are unavailable. Submit to recheck the connection only.",
+        "data": {
+          "host": "Gateway LAN IP",
+          "port": "TCP port"
+        }
+      },
+      "module_ready": {
+        "title": "3030 configured, waiting for connection",
+        "description": "Socket A on **{host}** is already set to TCP Server 3030. No changes were submitted. Review the [network settings](http://{host}/CN/app_config.html) and connectivity. Allow a moment if you just saved.\n\nSubmit to recheck this address without another login."
       }
     },
+    "progress": {
+      "searching": "Looking for gateways on your home network…",
+      "checking": "Verifying gateways. This can take up to 45 seconds…",
+      "direct": "Announcements unavailable. Checking direct connections…",
+      "waiting": "Waiting for gateway announcements. Discovery lasts up to 5 minutes in total. No restart is needed.",
+      "waiting_known": "Existing gateways are unchanged. Waiting for new gateways for up to 5 minutes in total."
+    },
     "error": {
-      "no_gateways_found": "No ThinkHome gateway responded on this subnet. Check the /24 prefix or use manual IP entry.",
-      "cannot_connect": "Unable to connect or complete CMD 0x02/0x03 handshake with the gateway. If USR-WIFI232 is rebooting (~20s), wait briefly and retry.",
-      "unknown": "Unexpected error while probing the gateway."
+      "cannot_connect": "Could not verify the gateway. Check the address and port, or whether the gateway is already in use.",
+      "confirm_host": "Check the gateway IP again.",
+      "confirm_apply": "Confirm authorization or cancel.",
+      "credentials": "Check the module credentials. No automatic retries or changes were made."
     },
     "abort": {
-      "already_configured": "This ThinkHome gateway is already configured (its IP has been updated)."
+      "already_configured": "Gateway already configured. Its address was left unchanged.",
+      "expired": "Discovery or authorization expired. Please try again.",
+      "already_in_progress": "This gateway is already being added.",
+      "unsupported": "Settings unchanged. This module or its network profile was not recognized as compatible.",
+      "credentials": "Check the module credentials. No automatic retries or changes were made.",
+      "module_changed": "The gateway or settings changed, or authorization expired. No change submitted. Check again.",
+      "unreachable": "Could not read the admin page. No change submitted.",
+      "not_refused": "No confirmed refusal on port 3030. Check the address, network or protocol. Settings unchanged.",
+      "backup_failed": "Backup verification failed. No change submitted."
     }
   },
   "options": {
@@ -50,9 +147,35 @@
         "data": {
           "read_only": "Global read-only observation mode (block all control writes)",
           "rescan_now": "Rescan the RS-485 bus now",
-          "ac_scan_once": "Observe AC zones once (reconnect this gateway and extend discovery to 90 seconds, no pairing)"
+          "ac_scan_once": "Observe AC zones once (reconnect this gateway and extend discovery to 90 seconds, no pairing)",
+          "repair": "Repair offline gateway address (other changes on this page will not be saved)"
+        }
+      },
+      "repair": {
+        "title": "Repair offline gateway",
+        "description": "Submit to update the address and port. Only a gateway with the same ID will be accepted.",
+        "data": {
+          "host": "Gateway LAN IP",
+          "port": "TCP port"
+        }
+      },
+      "connection": {
+        "title": "Gateway verification pending",
+        "description": "Could not verify that **{host}** is the original gateway. An IP may have been reassigned. The integration will not sign in or change module settings.\n\nVerify the device independently before checking [network settings](http://{host}/CN/app_config.html). Submit to recheck the connection. The address is updated only when the gateway ID matches.",
+        "data": {
+          "host": "Gateway LAN IP",
+          "port": "TCP port"
         }
       }
+    },
+    "error": {
+      "cannot_connect": "Could not verify the gateway. Check the address and port, or whether the gateway is already in use.",
+      "wrong_gateway": "The gateway ID does not match this entry. The original address was kept. Check the IP and retry.",
+      "changed": "The gateway changed. Reopen its options."
+    },
+    "abort": {
+      "online": "Gateway is connecting or online. No address was changed.",
+      "expired": "Discovery or authorization expired. Please try again."
     }
   }
 }

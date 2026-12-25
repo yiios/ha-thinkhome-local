@@ -5,12 +5,13 @@ import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
+from ipaddress import IPv4Address, IPv4Network
 import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
@@ -20,6 +21,7 @@ except ImportError:  # pragma: no cover - lightweight offline unit test stubs
     Store = None  # type: ignore[assignment,misc]
 
 from .client import P9SClient
+from .discovery import GatewayDiscovery, GatewaySearch, subnet_prefix_from_ip
 from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_SHORT_ACK_COORD,
@@ -975,7 +977,93 @@ def gateway_entry_title(host: str, coord_id: str, *, legacy: bool = False) -> st
     return f"{name} ({host}{suffix})"
 
 
+_DISCOVERY_KEY = f"{DOMAIN}_discovery"
+_TRANSITIONS = f"{DOMAIN}_transitioning"
+
+
+def _occupied(hass, host, port):
+    return any(isinstance(rt, ThinkHomeRuntime) and rt.client.state.connected
+               and (rt.client.host, rt.client.port) == (host, port)
+               for rt in hass.data.get(DOMAIN, {}).values())
+
+
+def gateway_discovery(hass: HomeAssistant) -> GatewayDiscovery:
+    if (service := hass.data.get(_DISCOVERY_KEY)) is None:
+        service = GatewayDiscovery(busy=lambda host, port: _occupied(hass, host, port))
+        hass.data[_DISCOVERY_KEY] = service
+
+        @callback
+        def stop(_event):
+            service.stop()
+
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop)
+    return service
+
+
+async def new_search(hass: HomeAssistant, port: int = DEFAULT_PORT, prefix=None) -> GatewaySearch:
+    """Keep automatic discovery on enabled home LANs, even on multihomed HA hosts."""
+    from homeassistant.components.network import async_get_adapters
+
+    local, networks = set(), set()
+    lans = (IPv4Network("10.0.0.0/8"), IPv4Network("172.16.0.0/12"), IPv4Network("192.168.0.0/16"))
+    for adapter in await async_get_adapters(hass):
+        for address in adapter["ipv4"]:
+            ip = IPv4Address(address["address"])
+            local.add(str(ip))
+            if not adapter["enabled"] or not any(ip in lan for lan in lans):
+                continue
+            if prefix and subnet_prefix_from_ip(str(ip)) != prefix:
+                continue
+            length = max(24, int(address["network_prefix"]))
+            if length < 31:
+                networks.add(IPv4Network((ip, length), strict=False))
+    return GatewaySearch(gateway_discovery(hass), networks, port, local=local)
+
+
+def commit_endpoint(hass, entry, runtime, old, gw, *, repair=False) -> bool:
+    """One synchronous compare-and-update for DHCP and explicit offline repair."""
+    coord = str(entry.data.get(CONF_COORD_ID, "")).upper()
+    service = hass.data.get(_DISCOVERY_KEY)
+    if (entry.entry_id in hass.data.get(_TRANSITIONS, ())
+            or hass.config_entries.async_get_entry(entry.entry_id) is not entry
+            or hass.data.get(DOMAIN, {}).get(entry.entry_id) is not runtime
+            or (entry.data[CONF_HOST], entry.data.get(CONF_PORT, DEFAULT_PORT)) != old
+            or not coord or not gw.matches(coord, gw.port if repair else old[1])
+            or (service and service.stopped) or _occupied(hass, gw.host, gw.port)):
+        return False
+    if runtime is None:
+        if not repair:
+            return False
+    elif (runtime.client.state.connected or runtime.coord_id != coord
+          or (runtime.client.host, runtime.client.port) != old):
+        return False
+    if old == (gw.host, gw.port):
+        return True
+    title = entry.title
+    if title == gateway_entry_title(old[0], coord):
+        title = gateway_entry_title(gw.host, coord)
+    data = {**entry.data, CONF_HOST: gw.host, CONF_PORT: gw.port}
+    try:
+        if not hass.config_entries.async_update_entry(entry, data=data, title=title):
+            return False
+    except Exception:
+        _LOGGER.warning("Gateway address update failed")
+        return False
+    if runtime:
+        runtime.client.accept_endpoint(gw.host, gw.port)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    pending = hass.data.setdefault(_TRANSITIONS, set())
+    pending.add(entry.entry_id)
+    try:
+        return await _setup_entry(hass, entry)
+    finally:
+        pending.discard(entry.entry_id)
+
+
+async def _setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up ThinkHome Local with live dynamic device discovery from P9S."""
     host: str = entry.data[CONF_HOST]
     port: int = int(entry.data.get(CONF_PORT, DEFAULT_PORT))
@@ -985,30 +1073,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if entry.title == gateway_entry_title(host, coord_id, legacy=True):
         hass.config_entries.async_update_entry(entry, title=gateway_entry_title(host, coord_id))
 
-    def _on_host_changed(new_host: str) -> None:
-        old_host = entry.data[CONF_HOST]
-        if old_host != new_host:
-            _LOGGER.info(
-                "Persisting updated DHCP IP for ThinkHome P9S (%s): %s -> %s",
-                coord_id,
-                old_host,
-                new_host,
-            )
-            hass.config_entries.async_update_entry(
-                entry,
-                data={**entry.data, CONF_HOST: new_host},
-                title=(
-                    gateway_entry_title(new_host, coord_id)
-                    if entry.title == gateway_entry_title(old_host, coord_id)
-                    else entry.title
-                ),
-            )
+    def _on_host_changed(old, gw):
+        return commit_endpoint(hass, entry, runtime, old, gw)
+
+    async def _rediscover(expected, prefix, port):
+        search = await new_search(hass, port, prefix)
+        try:
+            await search.scan(interval=8)
+            if not search.complete:
+                return None
+            return next((g for g in search.results() if g.coord_id == expected), None)
+        finally:
+            search.close()
 
     client = P9SClient(
         host=host,
         port=port,
         expected_coord_id=coord_id or None,
         on_host_changed=_on_host_changed,
+        rediscover_fn=_rediscover,
+        endpoint_busy=lambda host, port: _occupied(hass, host, port),
         learned_short_heartbeat=bool(coord_id and entry.data.get(CONF_SHORT_ACK_COORD) == coord_id),
         control_allowed=lambda: not entry.options.get(CONF_READ_ONLY, False),
         owns_terminal=lambda tid: _owns_terminal(hass, client, tid),
@@ -1134,11 +1218,17 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a ThinkHome P9S config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    runtime: ThinkHomeRuntime | None = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-    if runtime is not None:
-        await runtime.client.stop()
-    return unload_ok
+    pending = hass.data.setdefault(_TRANSITIONS, set())
+    pending.add(entry.entry_id)
+    try:
+        if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+            return False
+        runtime = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if runtime is not None:
+            await runtime.client.stop()
+        return True
+    finally:
+        pending.discard(entry.entry_id)
 
 
 def get_runtime(hass: HomeAssistant, entry: ConfigEntry) -> ThinkHomeRuntime:

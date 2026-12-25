@@ -75,17 +75,23 @@ def _install_ha_stubs() -> None:
         def __init_subclass__(cls, **kwargs):
             pass
 
+        def async_show_progress(self, *, step_id, progress_action, progress_task):
+            return dict(type="progress", step_id=step_id, action=progress_action, task=progress_task)
+
+        def async_show_progress_done(self, *, next_step_id):
+            return dict(type="done", step_id=next_step_id)
+
         async def async_set_unique_id(self, unique_id: str) -> None:
             self._unique_id = unique_id
 
         def _abort_if_unique_id_configured(self, updates=None) -> None:
             self._updates = updates
 
-        def async_show_menu(self, *, step_id: str, menu_options: list[str]) -> dict:
-            return {"type": "menu", "step_id": step_id, "menu_options": menu_options}
+        def async_show_menu(self, *, step_id: str, menu_options: list[str], **kwargs) -> dict:
+            return {"type": "menu", "step_id": step_id, "menu_options": menu_options, **kwargs}
 
-        def async_show_form(self, *, step_id: str, data_schema=None, errors=None) -> dict:
-            return {"type": "form", "step_id": step_id, "errors": errors or {}}
+        def async_show_form(self, *, step_id: str, data_schema=None, errors=None, **kwargs) -> dict:
+            return {"type": "form", "step_id": step_id, "errors": errors or {}, **kwargs}
 
         def async_create_entry(
             self, *, title: str, data: dict, options: dict | None = None
@@ -96,8 +102,11 @@ def _install_ha_stubs() -> None:
             return {"type": "abort", "reason": reason}
 
     class OptionsFlow:
-        def async_show_form(self, *, step_id: str, data_schema=None, errors=None) -> dict:
-            return {"type": "form", "step_id": step_id, "errors": errors or {}}
+        def async_abort(self, *, reason):
+            return dict(type="abort", reason=reason)
+
+        def async_show_form(self, *, step_id: str, data_schema=None, errors=None, **kwargs) -> dict:
+            return {"type": "form", "step_id": step_id, "errors": errors or {}, **kwargs}
 
         def async_create_entry(self, *, title: str, data: dict) -> dict:
             return {"type": "create_entry", "title": title, "data": data}
@@ -760,7 +769,7 @@ class TestProtocolCodecs(unittest.TestCase):
         self.assertEqual(cur.tilt, 30)
 
     def test_udp1011_beacon_parser(self) -> None:
-        raw = bytes.fromhex("6116000d01c0a80132001ac104999988889b7117")
+        raw = bytes.fromhex("6116000d01c0a80132001ac10499998888427117")
         parsed = parse_udp1011_beacon(raw)
         self.assertEqual(parsed, {"ip": "192.168.1.50", "coord_id": "001AC10499998888"})
         self.assertEqual(parse_udp1011_beacon(raw.hex().encode("ascii")), parsed)
@@ -1737,25 +1746,20 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
     async def test_instant_config_flow_stores_no_locked_device_list(self) -> None:
         cf_mod = importlib.import_module("custom_components.thinkhome_p9s.config_flow")
         flow = cf_mod.ThinkHomeP9SConfigFlow()
-        menu = await flow.async_step_user()
-        self.assertEqual(menu["type"], "menu")
-        self.assertEqual(menu["menu_options"], ["scan_lan", "manual"])
+        from custom_components.thinkhome_p9s import _DISCOVERY_KEY
+        from custom_components.thinkhome_p9s.discovery import GatewayDiscovery
 
-        orig_probe = cf_mod.async_probe_p9s
-
-        async def _fake_probe(host: str, port: int = 3030, timeout: float = 10.0):
-            return await orig_probe(host, port, timeout=2.0, connection_factory=self.mock.connect)
-
-        cf_mod.async_probe_p9s = _fake_probe
-        try:
-            res = await flow.async_step_manual({"host": "192.168.1.50", "port": 3030})
-            self.assertEqual(res["type"], "create_entry")
-            self.assertEqual(res["title"], "ThinkHome Local (192.168.1.50 · 8888)")
-            self.assertEqual(set(res["data"].keys()), {"host", "port", CONF_COORD_ID})
-            self.assertEqual(res["data"][CONF_COORD_ID], self.gateway_coord)
-            self.assertFalse(res["options"][CONF_READ_ONLY])
-        finally:
-            cf_mod.async_probe_p9s = orig_probe
+        flow.hass = types.SimpleNamespace(
+            data={_DISCOVERY_KEY: GatewayDiscovery(connection_factory=self.mock.connect)},
+            config_entries=types.SimpleNamespace(async_entries=lambda domain: []),
+        )
+        res = await flow.async_step_manual({"host": "192.168.1.50", "port": 3030})
+        self.assertEqual(res["type"], "create_entry")
+        self.assertEqual(res["title"], "ThinkHome Local (192.168.1.50 · 8888)")
+        self.assertEqual(set(res["data"].keys()), {"host", "port", CONF_COORD_ID})
+        self.assertEqual(res["data"][CONF_COORD_ID], self.gateway_coord)
+        self.assertFalse(res["options"][CONF_READ_ONLY])
+        self.assertIsNone(flow._updates)
 
     async def test_dhcp_ip_change_and_ip_collision_self_healing(self) -> None:
         """Verify automatic IP migration by coord_id when DHCP changes P9S IP."""
@@ -1791,7 +1795,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             "192.168.1.50",
             3030,
             expected_coord_id=self.gateway_coord,
-            on_host_changed=migrated_hosts.append,
+            on_host_changed=lambda old, gw: migrated_hosts.append(gw.host) is None,
             post_login_wait=0.05,
             bind_interval=0.02,
             discovery_window=0.2,

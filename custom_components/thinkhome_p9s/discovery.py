@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv4Network
 import logging
+from time import monotonic
 import socket
 from typing import Awaitable, Callable
 
@@ -39,6 +41,7 @@ from .protocol import (
     build_cmd16_heartbeat_ack,
     build_cmdfe_discovery,
     parse_udp1011_beacon,
+    valid_coord_id,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,7 +60,12 @@ class DiscoveredGateway:
     host: str
     port: int
     coord_id: str
-    source: str  # "tcp3030" | "udp1011"
+    source: str
+    checked_at: float | None = None
+
+    def matches(self, cid, port):
+        return (self.source == "tcp3030" and self.port == port and self.checked_at is not None
+                and self.coord_id == cid.upper() and valid_coord_id(self.coord_id))
 
 
 @dataclass
@@ -122,7 +130,9 @@ async def async_probe_p9s(
                     raise ConnectionError("P9S closed connection during CMD 0x02 probe")
                 for frame in parser.feed(chunk):
                     if frame.cmd == 0x03 and len(frame.data) >= 10:
-                        return frame.data[:8].hex().upper()
+                        cid = frame.data[:8].hex().upper()
+                        if valid_coord_id(cid):
+                            return cid
         raise TimeoutError(f"No CMD 0x03 response from {host}:{port}")
     finally:
         writer.close()
@@ -133,20 +143,255 @@ async def async_probe_p9s(
 
 
 class _UDP1011Protocol(asyncio.DatagramProtocol):
-    def __init__(self, hits: dict[str, DiscoveredGateway], port: int) -> None:
-        self._hits = hits
-        self._port = port
+    def __init__(self, owner: GatewayDiscovery) -> None:
+        self.owner = owner
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         parsed = parse_udp1011_beacon(data)
-        if parsed:
-            ip = parsed["ip"] or addr[0]
-            self._hits[ip] = DiscoveredGateway(
-                host=ip,
-                port=self._port,
-                coord_id=parsed["coord_id"],
-                source="udp1011",
-            )
+        if parsed and parsed["ip"] == addr[0]:
+            self.owner.observe(parsed["coord_id"], addr[0])
+
+
+class GatewayDiscovery:
+    """One passive listener and one in-flight protocol check per endpoint."""
+
+    def __init__(self, *, probe=async_probe_p9s, listener=None, clock=monotonic,
+                 busy=lambda host, port: False, connection_factory=_default_open_connection):
+        self.probe = probe
+        self.clock = clock
+        self.busy = busy
+        self._listener = listener
+        self._connection_factory = connection_factory
+        self._lock = asyncio.Lock()
+        self._transport = None
+        self._subscriptions: set[GatewaySearch] = set()
+        self._seen: dict[tuple[str, str], float] = {}
+        self._checks: dict[tuple[str, int], asyncio.Task] = {}
+        self._waiters: dict[asyncio.Task, int] = {}
+        self.stopped = False
+        self.overflow = False
+
+    def observe(self, cid: str, host: str) -> None:
+        if not any(s.allows(host) for s in self._subscriptions):
+            return
+        self._expire()
+        key = cid, host
+        if key not in self._seen and len(self._seen) >= 128:
+            self.overflow = True
+            return
+        fresh = key not in self._seen
+        self._seen[key] = self.clock()
+        if fresh:
+            for sub in self._subscriptions:
+                if sub.allows(host):
+                    sub.remember(key)
+                    sub.change.set()
+
+    def _expire(self):
+        for key, seen in list(self._seen.items()):
+            if self.clock() - seen >= 300:
+                del self._seen[key]
+
+    async def subscribe(self, search: GatewaySearch) -> None:
+        async with self._lock:
+            if self.stopped or search.closed:
+                return
+            if self._transport is None and search.networks:
+                create = self._listener or asyncio.get_running_loop().create_datagram_endpoint
+                try:
+                    transport, _ = await create(lambda: _UDP1011Protocol(self), local_addr=("0.0.0.0", 1011))
+                except OSError:
+                    _LOGGER.debug("ThinkHome discovery listener unavailable")
+                else:
+                    if self.stopped or search.closed:
+                        transport.close()
+                        return
+                    self._transport = transport
+            self._subscriptions.add(search)
+            for key in search.candidates:
+                search.remember(key)
+
+    def release(self, search: GatewaySearch) -> None:
+        self._subscriptions.discard(search)
+        if not self._subscriptions:
+            if self._transport is not None:
+                self._transport.close()
+                self._transport = None
+            self._seen.clear()
+            self.overflow = False
+
+    def stop(self):
+        self.stopped = True
+        for sub in list(self._subscriptions):
+            sub.close()
+        for task in self._waiters:
+            task.cancel()
+
+    async def verify(self, host: str, port: int, *, manual=False, report_refusal=False) -> DiscoveredGateway | None:
+        """A caller's deadline must never truncate another caller's handshake."""
+        key = host, port
+        if self.stopped or self.busy(*key):
+            return None
+        if manual:
+            try:
+                ip = IPv4Address(host)
+            except ValueError:
+                return None
+            if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+                return None
+
+        async def run():
+            if self.stopped or self.busy(*key):
+                return None
+            try:
+                async with asyncio.timeout(14):
+                    cid = await self.probe(host, port, timeout=10 if manual else 8,
+                                           connect_timeout=3 if manual else 1,
+                                           connection_factory=self._connection_factory)
+            except ConnectionRefusedError:
+                raise
+            except (OSError, TimeoutError):
+                return None
+            if not cid or not valid_coord_id(cid) or self.busy(*key):
+                return None
+            return DiscoveredGateway(host, port, cid.upper(), "tcp3030", self.clock())
+
+        task = self._checks.get(key)
+        if task is None or task.done():
+            task = self._checks[key] = asyncio.create_task(run())
+            self._waiters[task] = 0
+        self._waiters[task] += 1
+        try:
+            return await asyncio.shield(task)
+        except ConnectionRefusedError:
+            if report_refusal:
+                raise
+            return None
+        finally:
+            self._waiters[task] -= 1
+            if not self._waiters[task]:
+                self._waiters.pop(task)
+                if self._checks.get(key) is task:
+                    self._checks.pop(key)
+                if not task.done():
+                    task.cancel()
+
+
+class GatewaySearch:
+    """Per-operation evidence. Announcements never become verified results."""
+
+    def __init__(self, service: GatewayDiscovery, networks, port=DEFAULT_PORT, *, local=()):
+        self.service = service
+        self.networks = tuple(networks)
+        self.local = set(local)
+        self.port = port
+        self.change = asyncio.Event()
+        self.verified: dict[str, DiscoveredGateway] = {}
+        self.closed = self.complete = False
+        self._rechecked: set[str] = set()
+        self.changed: set[str] = set()
+        # Expired or released observations may veto a write, never authorize one.
+        self.observed: set[tuple[str, str]] = set()
+        self.incomplete_history = False
+        self.start = service.clock()
+
+    def remember(self, key):
+        if len(self.observed) < 128:
+            self.observed.add(key)
+        elif key not in self.observed:
+            self.incomplete_history = True
+
+    def allows(self, host):
+        ip = IPv4Address(host)
+        return (host not in self.local and
+                any(ip in net and ip not in (net.network_address, net.broadcast_address)
+                    for net in self.networks))
+
+    @property
+    def listening(self):
+        return not self.closed and self.service._transport is not None and bool(self.networks)
+
+    @property
+    def candidates(self):
+        self.service._expire()
+        return {(cid, host) for cid, host in self.service._seen if self.allows(host)}
+
+    def evidence(self):
+        return self.candidates | {(g.coord_id, g.host) for g in self.verified.values()}
+
+    def conflict(self, cid, host):
+        return host in self.changed or any((c == cid) != (h == host) for c, h in self.evidence())
+
+    def results(self):
+        if self.closed or self.service.overflow:
+            return []
+        return [g for g in self.verified.values() if not self.conflict(g.coord_id, g.host)]
+
+    async def recheck_conflicts(self):
+        """Verify conflicting endpoints once. Never choose between inconsistent IDs."""
+        hosts = {h for c, h in self.evidence() if self.conflict(c, h)} - self._rechecked
+        if not hosts or self.closed or self.service.overflow:
+            return
+        self._rechecked.update(hosts)
+        # Limit the work. An unresolved conflict remains visible to the caller.
+        if len(hosts) > 4:
+            return
+        async with asyncio.TaskGroup() as group:
+            for host in hosts:
+                group.create_task(self.check(host))
+
+    async def check(self, host, *, report_refusal=False):
+        if self.closed or not self.allows(host):
+            return None
+        gw = await self.service.verify(host, self.port, report_refusal=report_refusal)
+        if gw and not self.closed:
+            previous = self.verified.get(host)
+            if previous and previous.coord_id != gw.coord_id:
+                self.changed.add(host)
+                return None
+            self.verified[host] = gw
+        return gw
+
+    async def scan(self, *, rounds=2, interval=10.0, concurrency=48, listen=True):
+        if listen:
+            await self.service.subscribe(self)
+        if self.closed or self.service.stopped or not self.networks:
+            return
+        sem = asyncio.Semaphore(concurrency)
+
+        async def one(host):
+            async with sem:
+                if not self.closed and host not in self.verified:
+                    await self.check(host)
+
+        try:
+            async with asyncio.timeout(max(0, self.start + 45 - self.service.clock())):
+                for rnd in range(rounds):
+                    if self.closed:
+                        return
+                    # Keep the existing /24 discovery scope, only on enabled local links.
+                    hosts = dict.fromkeys(str(ip) for net in self.networks for ip in net.hosts()
+                                          if str(ip) not in self.local)
+                    async with asyncio.TaskGroup() as group:
+                        for host in hosts:
+                            group.create_task(one(host))
+                    if self.verified or rnd + 1 == rounds:
+                        break
+                    await asyncio.sleep(interval)
+                await self.recheck_conflicts()
+                self.complete = True
+        except TimeoutError:
+            pass
+        _LOGGER.debug("Discovery complete=%s listening=%s verified=%d candidates=%d elapsed=%.1f",
+                      self.complete, self.listening, len(self.verified), len(self.candidates),
+                      self.service.clock() - self.start)
+
+    def close(self):
+        if not self.closed:
+            self.incomplete_history |= self.service.overflow
+            self.closed = True
+            self.change.set()
+            self.service.release(self)
 
 
 async def async_discover_lan_gateways(
@@ -160,62 +405,23 @@ async def async_discover_lan_gateways(
     listen_udp1011: bool = True,
     connection_factory: ConnectionFactory = _default_open_connection,
 ) -> list[DiscoveredGateway]:
-    """Auto-discover ThinkHome P9S gateways on the LAN.
-
-    Combines passive UDP 1011 beacon listening with multi-round TCP 3030 scanning
-    (each candidate verified via read-only CMD 0x02 -> CMD 0x03) so gateways in the
-    USR-WIFI232 15-30s idle reboot window are reliably discovered.
-    """
+    """Pure-Python API, returning only verified direct connections."""
     prefix = (subnet_prefix or "").strip().rstrip(".") or detect_local_subnet_prefix()
-    hits: dict[str, DiscoveredGateway] = {}
+    if not prefix:
+        return []
+    network = IPv4Network(f"{prefix}.0/24")
 
-    udp_transport: asyncio.DatagramTransport | None = None
-    if listen_udp1011:
-        loop = asyncio.get_running_loop()
-        try:
-            udp_transport, _ = await loop.create_datagram_endpoint(
-                lambda: _UDP1011Protocol(hits, port),
-                local_addr=("0.0.0.0", 1011),
-                reuse_port=False,
-            )
-        except OSError as err:
-            _LOGGER.debug("Could not bind UDP 1011 passive listener (%s); using TCP scan only", err)
+    async def probe(host, port, **kwargs):
+        kwargs["connect_timeout"] = connect_timeout
+        return await async_probe_p9s(host, port, **kwargs)
 
-    sem = asyncio.Semaphore(concurrency)
-
-    async def _probe_ip(ip: str) -> None:
-        async with sem:
-            try:
-                cid = await async_probe_p9s(
-                    ip,
-                    port,
-                    timeout=3.0,
-                    connect_timeout=connect_timeout,
-                    connection_factory=connection_factory,
-                )
-            except Exception:  # noqa: BLE001
-                return
-            hits[ip] = DiscoveredGateway(host=ip, port=port, coord_id=cid, source="tcp3030")
-
+    search = GatewaySearch(GatewayDiscovery(probe=probe, connection_factory=connection_factory), [network], port)
     try:
-        for rnd in range(max(1, rounds)):
-            if prefix:
-                tasks = [asyncio.create_task(_probe_ip(f"{prefix}.{i}")) for i in range(1, 255)]
-                await asyncio.gather(*tasks, return_exceptions=True)
-            else:
-                await asyncio.sleep(min(round_interval, 5.0))
-            if hits:
-                break
-            if rnd + 1 < rounds:
-                await asyncio.sleep(round_interval)
+        await search.scan(rounds=rounds, interval=round_interval,
+                          concurrency=concurrency, listen=listen_udp1011)
+        return sorted(search.results(), key=lambda g: IPv4Address(g.host))
     finally:
-        if udp_transport is not None:
-            udp_transport.close()
-
-    return sorted(
-        hits.values(),
-        key=lambda gw: tuple(int(p) for p in gw.host.split(".")) if gw.host.count(".") == 3 else (0,),
-    )
+        search.close()
 
 
 def subnet_prefix_from_ip(host: str) -> str | None:

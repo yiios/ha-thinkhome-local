@@ -146,7 +146,7 @@ _LOGGER = logging.getLogger(__name__)
 
 StateCallback = Callable[[], None]
 EventCallback = Callable[[dict], None]
-HostChangedCallback = Callable[[str], None]
+HostChangedCallback = Callable[[tuple[str, int], DiscoveredGateway], bool]
 RediscoverFn = Callable[[str, str | None, int], Awaitable[DiscoveredGateway | None]]
 
 __all__ = ["P9SClient", "StateCallback", "EventCallback", "HostChangedCallback", "async_probe_p9s"]
@@ -246,6 +246,7 @@ class P9SClient:
         expected_coord_id: str | None = None,
         subnet_prefix: str | None = None,
         on_host_changed: HostChangedCallback | None = None,
+        endpoint_busy: Callable[[str, int], bool] | None = None,
         read_timeout: float = 48.0,
         reconnect_delays: tuple[float, ...] = (3.0, 3.0, 5.0, 10.0),
         post_login_wait: float = 0.45,
@@ -266,6 +267,8 @@ class P9SClient:
         self.expected_coord_id = expected_coord_id.upper() if expected_coord_id else None
         self.subnet_prefix = subnet_prefix or subnet_prefix_from_ip(host)
         self._on_host_changed = on_host_changed
+        self._endpoint_busy = endpoint_busy
+        self._endpoint_generation = 0
         self.read_timeout = read_timeout
         self.reconnect_delays = reconnect_delays
         self.post_login_wait = post_login_wait
@@ -2290,10 +2293,12 @@ class P9SClient:
         coord_id = self.expected_coord_id or self.state.coord_id
         if not coord_id:
             return False
-        now = asyncio.get_running_loop().time()
+        now = monotonic()
         if not force and (now - self._last_rediscover_ts) < self.rediscover_cooldown:
             return False
         self._last_rediscover_ts = now
+        generation = self._endpoint_generation
+        old = self.host, self.port
 
         prefix = self.subnet_prefix or subnet_prefix_from_ip(self.host)
         _LOGGER.info(
@@ -2317,38 +2322,47 @@ class P9SClient:
             _LOGGER.warning("LAN re-discovery for coord_id=%s failed: %s", coord_id, err)
             return False
 
-        if gw is None:
-            _LOGGER.info("LAN re-discovery did not find coord_id=%s yet", coord_id)
+        if (not isinstance(gw, DiscoveredGateway) or not gw.matches(coord_id, old[1])
+                or gw.checked_at is None or not now <= gw.checked_at <= monotonic()
+                or generation != self._endpoint_generation
+                or self._stop_event.is_set() or self.state.connected
+                or old != (self.host, self.port) or not subnet_prefix_from_ip(gw.host)
+                or (prefix and subnet_prefix_from_ip(gw.host) != prefix)):
             return False
-
-        if gw.host != self.host:
-            old_host = self.host
-            self.host = gw.host
-            new_prefix = subnet_prefix_from_ip(gw.host)
-            if new_prefix:
-                self.subnet_prefix = new_prefix
-            self.ip_migration_count += 1
-            _LOGGER.warning(
-                "ThinkHome P9S (%s) moved IP via DHCP: %s -> %s (source=%s)",
-                coord_id,
-                old_host,
-                gw.host,
-                gw.source,
-            )
-            if self._on_host_changed is not None:
-                try:
-                    self._on_host_changed(gw.host)
-                except Exception:  # noqa: BLE001
-                    _LOGGER.exception("Error in on_host_changed callback")
-            self._notify()
+        if gw.host == self.host:
+            return True
+        if self._on_host_changed:
+            try:
+                if not self._on_host_changed(old, gw):
+                    return False
+            except Exception:
+                _LOGGER.warning("Gateway address change declined")
+                return False
+        self.accept_endpoint(gw.host, gw.port)
+        self.ip_migration_count += 1
+        self._notify()
         return True
 
+    def accept_endpoint(self, host: str, port: int) -> None:
+        """Invalidate earlier attempts after the entry has accepted the change."""
+        if (host, port) != (self.host, self.port):
+            self._endpoint_generation += 1
+            self.host, self.port = host, port
+            self.subnet_prefix = subnet_prefix_from_ip(host)
+
     async def _run_single_session(self) -> None:
+        generation = self._endpoint_generation
+        if self._endpoint_busy and self._endpoint_busy(self.host, self.port):
+            raise _WrongGatewayError("Endpoint already in use by another gateway")
         _LOGGER.info("Connecting to ThinkHome P9S at %s:%s", self.host, self.port)
         reader, writer = await asyncio.wait_for(
             self._connection_factory(self.host, self.port),
             timeout=5.0,
         )
+        if (generation != self._endpoint_generation or self._stop_event.is_set()
+                or (self._endpoint_busy and self._endpoint_busy(self.host, self.port))):
+            writer.close()
+            raise ConnectionError("Gateway endpoint changed during connection")
         self._writer = writer
         self.state.upgrading = False
         self._clock_sync_pending = False

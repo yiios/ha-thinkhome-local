@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-import socket
+from ipaddress import IPv4Address
 from typing import Any
 
 from .px_catalog import PX_CATALOG
@@ -1495,19 +1495,31 @@ def decode_px_profile(attr: bytes) -> dict[str, Any]:
     return result
 
 
+def valid_coord_id(value: str) -> bool:
+    """A coordinator has an eight-byte, non-placeholder ID."""
+    return (len(value) == 16 and value.upper() not in {"0" * 16, "F" * 16}
+            and all(c in "0123456789abcdefABCDEF" for c in value))
+
+
 def parse_udp1011_beacon(payload: bytes) -> dict[str, str] | None:
-    """Parse P9S 20-byte UDP 1011 discovery broadcast."""
+    """Only accept the exact discovery frame, in binary or ASCII hex."""
     raw = payload
-    if len(raw) >= 40 and raw.startswith(b"6116000d01"):
+    if len(raw) != 20:
+        if len(raw) > 64 or len(raw.strip()) != 40:
+            return None
         try:
             raw = bytes.fromhex(raw.decode("ascii").strip())
-        except Exception:  # noqa: BLE001
+        except ValueError:
             return None
-    if len(raw) == 20 and raw[:5] == b"\x61\x16\x00\x0d\x01" and raw[-2:] == b"\x71\x17":
-        ip_str = socket.inet_ntoa(raw[5:9])
-        coord_id = raw[9:17].hex().upper()
-        return {"ip": ip_str, "coord_id": coord_id}
-    return None
+    if (len(raw) != 20 or raw[:5] != b"\x61\x16\x00\x0d\x01"
+            or raw[-2:] != b"\x71\x17" or sum(raw[4:18]) % 256 != 255):
+        return None
+    ip = IPv4Address(raw[5:9])
+    cid = raw[9:17].hex().upper()
+    if (not valid_coord_id(cid) or ip.is_loopback or ip.is_unspecified
+            or ip.is_multicast or ip.is_reserved or ip.is_link_local):
+        return None
+    return {"ip": str(ip), "coord_id": cid}
 
 
 @dataclass(frozen=True)

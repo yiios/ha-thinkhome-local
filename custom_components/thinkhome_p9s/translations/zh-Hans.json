@@ -2,44 +2,141 @@
   "config": {
     "step": {
       "user": {
-        "title": "添加 ThinkHome 本地网关",
-        "description": "纯局域网直连，无需导出 App 沙盒、无需厂商云端、无需静态 IP。添加后直接从网关实时动态获取全屋设备，不固化设备清单。",
+        "title": "添加 ThinkHome 网关"
+      },
+      "announced": {
+        "title": "已发现网关，尚未连接",
+        "description": "收到编号尾号 **{suffix}** 的网关公告，地址为 **{host}**。可通过 [网络通信配置](http://{host}/CN/app_config.html) 核对设备。若已手动开启 3030，选择 **重新验证此网关**。\n\n仅在 3030 明确拒绝连接且地址可用时显示授权检查。",
         "menu_options": {
-          "scan_lan": "自动扫描局域网内的网关（推荐）",
-          "manual": "手动输入网关的局域网 IP"
+          "recheck": "重新验证此网关",
+          "module": "授权检查通信模块",
+          "retry": "重新查找",
+          "manual": "高级 · 输入地址"
         }
       },
-      "scan_lan": {
-        "title": "自动扫描局域网内的网关",
-        "description": "结合 UDP 1011 被动监听与多轮 TCP 3030 握手自动定位网关；添加完成后，后台约 30 秒内自动把全屋所有设备实时同步到 HA。",
-        "data": {
-          "subnet": "局域网 /24 网段前缀（如 192.168.0）",
-          "port": "TCP 端口"
+      "not_found": {
+        "title": "查找网关",
+        "description": "本轮未发现可连接的新网关。请确认网关和 HA 位于同一家庭网络。",
+        "menu_options": {
+          "retry": "重新查找",
+          "manual": "高级 · 输入地址"
+        }
+      },
+      "unavailable": {
+        "title": "查找网关",
+        "description": "无法监听网关公告，直连也未发现新网关。请检查 HA 网络接口及 UDP 1011 占用情况。",
+        "menu_options": {
+          "retry": "重新查找",
+          "manual": "高级 · 输入地址"
+        }
+      },
+      "configured": {
+        "title": "查找网关",
+        "description": "已有网关保持原配置，本轮未发现新网关。可在失联网关的配置选项中修复地址。",
+        "menu_options": {
+          "retry": "重新查找",
+          "manual": "高级 · 输入地址"
+        }
+      },
+      "conflict": {
+        "title": "查找网关",
+        "description": "网关编号与地址存在冲突，HA 未添加网关。若刚提交过通信设置，请核对模块后台。",
+        "menu_options": {
+          "retry": "重新查找",
+          "manual": "高级 · 输入地址"
         }
       },
       "select_gateway": {
-        "title": "选择 ThinkHome 网关",
-        "description": "局域网内发现多台 ThinkHome 网关，请选择要添加的一台。",
+        "title": "确认要添加的网关",
+        "description": "发现多台网关或查找范围不完整。请核对地址和网关编号尾号。",
         "data": {
-          "host": "已发现的网关"
+          "host": "网关"
         }
       },
       "manual": {
-        "title": "手动连接 ThinkHome 网关",
-        "description": "输入网关的局域网 IP（约 2 秒完成握手）。添加后集成会实时从网关动态获取全屋所有灯光、断路器、环境面板、空调、地暖与电动窗帘，无需等待。",
+        "title": "输入已知网关地址",
         "data": {
-          "host": "网关的局域网 IP",
+          "host": "网关局域网 IP",
           "port": "TCP 端口"
         }
+      },
+      "assist": {
+        "title": "网关拒绝了 3030 连接",
+        "description": "请先核对 **{host}** 的 [网络通信配置](http://{host}/CN/app_config.html)。如果已手动设为 TCP Server 3030，直接提交即可复检。\n\n需要集成协助时，勾选下方授权检查。下一步只读取配置，修改前还会请你确认。",
+        "data": {
+          "host": "网关局域网 IP",
+          "port": "TCP 端口",
+          "module_repair": "授权检查通信模块"
+        }
+      },
+      "module": {
+        "title": "授权读取通信设置",
+        "description": "请独立核对 **{host}**，再输入该设备的管理账号。模块只支持未加密的 HTTP，账号和密码会在本地网络明文传输。请仅在可信家庭网络中操作。\n\n本次先读取配置供你确认。集成不会保存密码到磁盘，预览 2 分钟后失效。",
+        "data": {
+          "confirm_host": "核对网关 IP",
+          "username": "模块管理账号",
+          "password": "模块管理密码"
+        }
+      },
+      "module_confirm": {
+        "title": "确认切换到本地直连",
+        "description": "**{host}** 的 Socket A 配置为主动连接 **{cloud}:4196**。确认后将替换为 **TCP Server 3030**，原客户端连接会中断，局域网内其他设备也可能访问此端口。\n\n保留 Socket B 的 {b_protocol} 参数 {b_host}:{b_port} 和串口设置。提交前备份网络参数，提交后自动复检。不会自动重启或回滚。请先确认能够在管理页恢复原配置。",
+        "data": {
+          "apply": "我有管理权限，确认备份并切换 Socket A"
+        }
+      },
+      "module_result": {
+        "title": "设置已读回，等待直连",
+        "description": "已读回 TCP Server 3030，协议验证尚未通过。若本型号需要重启通信模块才能生效，请在确认可中断后使用 [模块管理](http://{host}/CN/management.html) 中的重启功能。请勿恢复出厂设置。\n\n需要恢复时，在 [网络通信配置](http://{host}/CN/app_config.html) 中将 Socket A 改回 TCP Client，目标 **{cloud}:4196**。备份位于 HA 配置目录下的 `.storage/thinkhome_p9s.socket_backup.{host}`。\n\n提交只会复检 3030，不会再次写入。"
+      },
+      "module_uncertain": {
+        "title": "未确认配置结果",
+        "description": "已尝试提交一次，无法确认是否完整生效。请先核对管理页中的两路设置，避免重复提交。\n\n需要恢复时，在 [网络通信配置](http://{host}/CN/app_config.html) 中将 Socket A 改回 TCP Client，目标 **{cloud}:4196**。备份位于 HA 配置目录下的 `.storage/thinkhome_p9s.socket_backup.{host}`。\n\n提交只会复检 3030，不会再次写入。"
+      },
+      "address": {
+        "title": "输入网关地址或继续等待",
+        "description": "首轮未找到可直连的新网关。知道 IP 就填写后提交，通常使用端口 3030。即使 3030 尚未开启，也可以填写。\n\n不知道 IP 时，留空提交可继续等待网关公告。查找总时长最多 5 分钟。",
+        "data": {
+          "host": "网关局域网 IP",
+          "port": "TCP 端口"
+        }
+      },
+      "connection": {
+        "title": "暂时无法验证网关",
+        "description": "请核对 **{host}** 的地址、端口、网络和现有 HA 条目。也可打开 [网络通信配置](http://{host}/CN/app_config.html) 核对设备。\n\n当前无法安全切换通信设置。提交仅重新验证连接。",
+        "data": {
+          "host": "网关局域网 IP",
+          "port": "TCP 端口"
+        }
+      },
+      "module_ready": {
+        "title": "3030 已配置，等待连接",
+        "description": "**{host}** 的 Socket A 已配置为 TCP Server 3030。集成未写入。请核对 [网络通信配置](http://{host}/CN/app_config.html) 和连接状态。若刚刚保存，请稍等片刻。\n\n提交只复检该地址，无需再次登录。"
       }
     },
+    "progress": {
+      "searching": "正在查找家庭网络中的网关…",
+      "checking": "正在验证网关，查找最多持续 45 秒…",
+      "direct": "无法监听公告，正在尝试本地直连…",
+      "waiting": "正在等待网关公告，查找总时长最多 5 分钟。无需重启设备。",
+      "waiting_known": "已保留现有网关，正在等待新网关。查找总时长最多 5 分钟。"
+    },
     "error": {
-      "no_gateways_found": "当前网段未扫到 ThinkHome 网关，请确认网段前缀（如 192.168.0 或 192.168.1）或改用手动输入 IP。",
-      "cannot_connect": "无法连接网关或 CMD 0x02/0x03 握手失败。提示：USR-WIFI232 存在约 20 秒空闲重启窗口，可稍等片刻重试。",
-      "unknown": "探测 ThinkHome 网关时发生未知错误。"
+      "cannot_connect": "无法验证网关。请确认地址及端口是否正确，或网关是否已在使用。",
+      "confirm_host": "地址不一致，请重新核对。",
+      "confirm_apply": "请先确认授权，或取消本次操作。",
+      "credentials": "请核对模块账号和密码。未自动重试，未修改。"
     },
     "abort": {
-      "already_configured": "该 ThinkHome 网关已添加（已自动刷新其最新 IP）。"
+      "already_configured": "网关已添加，原有地址未更改。",
+      "expired": "查找或授权已过期，请重试。",
+      "already_in_progress": "此网关正在添加。",
+      "unsupported": "无法确认模块兼容性，未修改。仅支持已识别的 USR 配置页和指定的原厂云客户端模式。",
+      "credentials": "请核对模块账号和密码。未自动重试，未修改。",
+      "module_changed": "网关地址、配置或连接状态已变化，或授权已过期。未提交修改，请重新检查。",
+      "unreachable": "无法读取网关管理页面，未修改。",
+      "not_refused": "未确认 3030 拒绝连接，未修改。请先复检地址、网络或协议。",
+      "backup_failed": "无法保存并核对备份，已停止，未修改网关。"
     }
   },
   "options": {
@@ -50,9 +147,35 @@
         "data": {
           "read_only": "全局只读观测模式（开启后禁止所有设备控制写入）",
           "rescan_now": "立即重新扫描整个总线",
-          "ac_scan_once": "空调分区延长扫描（仅一次，重连此网关并扫描 90 秒，不对码）"
+          "ac_scan_once": "空调分区延长扫描（仅一次，重连此网关并扫描 90 秒，不对码）",
+          "repair": "修复失联网关地址（单独操作，不保存本页其他修改）"
+        }
+      },
+      "repair": {
+        "title": "修复失联网关",
+        "description": "提交即确认更新地址和端口。只有网关编号与原条目一致时才会保存。",
+        "data": {
+          "host": "网关局域网 IP",
+          "port": "TCP 端口"
+        }
+      },
+      "connection": {
+        "title": "暂时无法验证网关",
+        "description": "暂时无法核实 **{host}** 是否为原网关。即使 IP 相同，设备也可能已更换。集成不会登录或修改通信模块。\n\n请独立核实设备后检查 [网络通信配置](http://{host}/CN/app_config.html)。恢复连接后提交复检，只有网关编号一致才会更新地址。",
+        "data": {
+          "host": "网关局域网 IP",
+          "port": "TCP 端口"
         }
       }
+    },
+    "error": {
+      "cannot_connect": "无法验证网关。请确认地址及端口是否正确，或网关是否已在使用。",
+      "wrong_gateway": "网关编号与原条目不符，已保留原地址。请核对 IP 后重试。",
+      "changed": "网关状态已变化，请重新打开配置。"
+    },
+    "abort": {
+      "online": "网关正在连接或已在线，未更改地址。",
+      "expired": "查找或授权已过期，请重试。"
     }
   }
 }
