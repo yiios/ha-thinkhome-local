@@ -1,0 +1,51 @@
+custom_components/thinkhome_p9s/smartap/guide.html
+  053fa86543b37d19 28-29
+README.md
+  053fa86543b37d19 62
+tools/SmartAP.Windows/README.md
+  053fa86543b37d19 3,5,12
+tools/SmartAP.Windows/SmartAP.csproj
+  053fa86543b37d19 3,13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "bfe554db7e253430130c896c50d27bd221a32477",
+  "prompts": {
+    "053fa86543b37d19": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b759-c5a5-7a70-9a84-6437a8929c27",
+        "model": "ccs-openai/gpt-6.3-astra"
+      },
+      "human_author": "yiios",
+      "messages": [],
+      "total_additions": 8,
+      "total_deletions": 8,
+      "accepted_lines": 8,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "README.md": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "tools/SmartAP.Windows/SmartAP.csproj": {
+          "additions": 2,
+          "deletions": 2,
+          "accepted_lines": 2
+        },
+        "tools/SmartAP.Windows/README.md": {
+          "additions": 3,
+          "deletions": 3,
+          "accepted_lines": 3
+        },
+        "custom_components/thinkhome_p9s/smartap/guide.html": {
+          "additions": 2,
+          "deletions": 2,
+          "accepted_lines": 2
+        }
+      }
+    }
+  }
+}
