@@ -13,6 +13,7 @@ from homeassistant.core import callback
 from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_COORD_ID,
+    CONF_EARLY_ACK,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
     CONF_SUBNET,
@@ -195,6 +196,10 @@ class ThinkHomeP9SOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_RESCAN_NOW,
                     default=False,
+                ): bool,
+                vol.Optional(
+                    CONF_EARLY_ACK,
+                    default=bool(opts.get(CONF_EARLY_ACK, False)),
                 ): bool,
                 vol.Optional(CONF_AC_SCAN_ONCE, default=False): bool,
             }

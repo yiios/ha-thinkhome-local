@@ -906,6 +906,102 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.stop()
 
+    async def test_early_trial_is_entry_local_and_conservative(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        single = mod._HeartbeatSession(
+            started=0, ready=1, received=1, normal_writes=1, first_beat=21,
+            last_beat=21, last_rx=21, outcome="ConnectionResetError",
+        )
+        double = replace(single, received=2, normal_writes=2, last_beat=41,
+                         last_rx=41, closed_discovery=46, outcome="read_timeout")
+        default = P9SClient("192.0.2.1")
+        enabled = True
+        client = P9SClient("192.0.2.2", early_ack_enabled=lambda: enabled)
+        with patch.object(mod, "monotonic", return_value=51) as clock:
+            finish = client._finish_heartbeat_session
+            for change in (dict(outcome="control_reconnect"), dict(outcome="rescan"),
+                           dict(outcome="stopped"), dict(outcome="peer_closed"),
+                           dict(outcome="heartbeat_write_failed"), dict(ready=None),
+                           dict(received=0, normal_writes=0), dict(ignored=1),
+                           dict(normal_writes=0), dict(last_rx=22), dict(first_beat=1),
+                           dict(last_clock=20), dict(control_or_refresh=True), dict(max_write_ms=200)):
+                finish(single)
+                finish(replace(single, **change))
+                self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], 0, change)
+            for sample in (double, single, double, single):
+                clock.return_value = 89 if sample is double else 51
+                default._finish_heartbeat_session(sample)
+                finish(sample)
+            self.assertEqual(default.heartbeat_diagnostics()["mode"], "normal")
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
+            self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
+            finish(replace(single, mode="cmd06_trial", received=0, normal_writes=0))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+            self.assertEqual(client.heartbeat_diagnostics()["cooldown_s"], 1800)
+            for _ in range(5):
+                finish(single)
+            self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], 0)
+            clock.return_value = 2051
+            shifted = replace(single, started=2000, ready=2001, first_beat=2021,
+                              last_beat=2021, last_rx=2021)
+            for _ in range(4):
+                finish(shifted)
+            self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
+            enabled = False
+            finish(replace(shifted, mode="cmd06_trial", outcome="rescan"))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+            self.assertFalse(client.heartbeat_diagnostics()["early_ack_active"])
+
+    async def test_early_trial_wire_and_opt_out(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        enabled = True
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.01, bind_interval=0.001, reconnect_delays=(0.04,),
+            discovery_window=0.02, read_timeout=4, early_ack_enabled=lambda: enabled,
+        )
+        beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
+        with patch.object(mod, "monotonic", return_value=51.0) as clock:
+            for _ in range(4):
+                client._finish_heartbeat_session(mod._HeartbeatSession(
+                    started=0, ready=1, received=1, normal_writes=1, first_beat=21,
+                    last_beat=21, last_rx=21, outcome="ConnectionResetError"))
+            await client.start()
+            try:
+                await client.wait_ready(3)
+                writer = self.mock._writers[-1]
+                for count, offset in enumerate((20, 40, 65, 85, 105, 125, 145), 1):
+                    clock.return_value = 51 + offset
+                    if count == 7:
+                        enabled = False
+                    writer.write(beat)
+                    await writer.drain()
+                    await self._wait_until(lambda: self.mock.hb_acks_received == count)
+                    self.assertEqual(self.mock.heartbeat_frames[-1], bytes.fromhex("5AA5000106F95BB5"))
+                    self.assertEqual(client.heartbeat_diagnostics()["mode"],
+                                     "cmd06" if count >= 6 else "cmd06_trial")
+                diag = client.heartbeat_diagnostics()["current"]
+                for field in ("challenge_reply_s", "login_tx_s", "discovery_first_tx_s",
+                              "discovery_second_tx_s", "first_rx_after_login_s"):
+                    self.assertIsNotNone(diag[field], field)
+                self.assertEqual(diag["first_heartbeat_s"], 20)
+                self.assertFalse(diag["control_or_refresh"])
+                self.assertEqual(self.mock.login_count, 1)
+                writer.close()
+                await self._wait_until(lambda: self.mock.login_count == 2 and client.state.ready)
+                self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+                self.mock._writers[-1].write(beat)
+                await self._wait_until(lambda: self.mock.hb_acks_received == 8)
+                self.assertEqual(self.mock.heartbeat_frames[-1], build_cmd16_heartbeat_ack(0))
+                self.assertFalse(self.mock.cmd10_received)
+            finally:
+                await client.stop()
+
     async def test_cmd06_after_repeated_three_beat_timeouts(self):
         from unittest.mock import patch
         from custom_components.thinkhome_p9s import client as mod
@@ -1029,6 +1125,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         flow = ThinkHomeP9SOptionsFlow(entry)
         with patch.object(flow, "async_show_form", side_effect=lambda **kw: kw) as show:
             await flow.async_step_init()
+            self.assertIn("early_ack_trial", show.call_args.kwargs["data_schema"])
             self.assertNotIn("short_heartbeat", show.call_args.kwargs["data_schema"])
 
         async def load():
@@ -1038,6 +1135,9 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
 
         client = await load()
         self.assertFalse(client.heartbeat_diagnostics()["short_heartbeat"])
+        self.assertFalse(client.heartbeat_diagnostics()["early_ack_enabled"])
+        entry.options["early_ack_trial"] = True
+        self.assertTrue(client.heartbeat_diagnostics()["early_ack_enabled"])
         client._set_heartbeat_mode("trial")
         self.assertFalse(updates)
         client._set_heartbeat_mode("short")

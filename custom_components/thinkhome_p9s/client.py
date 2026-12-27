@@ -156,6 +156,34 @@ class _HeartbeatSession:
     max_write_ms: float = 0.0
     outcome: str = "connected"
 
+    challenge_reply: float | None = None
+    login_tx: float | None = None
+    discovery_first_tx: float | None = None
+    discovery_second_tx: float | None = None
+    first_rx_after_login: float | None = None
+    control_or_refresh: bool = False
+
+    def early_disconnect(self, ended: float) -> bool:
+        """Recognize only the observed single reset or double timeout profile."""
+        if (self.mode != "normal" or self.ready is None or self.ignored
+                or self.control_or_refresh or self.last_clock is not None or self.short_writes or self.cmd06_writes
+                or self.normal_writes != self.received or self.first_beat is None
+                or self.last_beat is None or self.last_rx != self.last_beat
+                or not 15 <= self.first_beat - self.ready <= 25
+                or self.max_write_ms > 100):
+            return False
+        silence = ended - self.last_beat
+        if self.received == 1:
+            return (self.outcome == "ConnectionResetError"
+                    and self.first_beat == self.last_beat and 8 <= silence <= 40)
+        return (
+            self.received == 2 and self.outcome == "read_timeout"
+            and 15 <= self.last_beat - self.first_beat <= 25
+            and self.closed_discovery is not None
+            and self.last_beat <= self.closed_discovery <= ended
+            and 45 <= silence <= 55
+        )
+
     def third_beat_timeout(self) -> bool:
         """Match the observed 20s, 40s, ~65s pattern followed by silence."""
         return (
@@ -197,6 +225,13 @@ class _HeartbeatSession:
             "cmd06_writes": self.cmd06_writes,
             "cmd06_format": "ebrain_8byte",
             "last_ac_status_s": offset(self.last_ac_status),
+            "challenge_reply_s": offset(self.challenge_reply),
+            "login_tx_s": offset(self.login_tx),
+            "discovery_first_tx_s": offset(self.discovery_first_tx),
+            "discovery_second_tx_s": offset(self.discovery_second_tx),
+            "first_rx_after_login_s": offset(self.first_rx_after_login),
+            "control_or_refresh": self.control_or_refresh,
+            "first_heartbeat_s": offset(self.first_beat),
             "last_heartbeat_s": offset(self.last_beat),
             "last_rx_s": offset(self.last_rx),
             "discovery_closed_s": offset(self.closed_discovery),
@@ -225,6 +260,7 @@ class P9SClient:
         rediscover_after_failures: int = 4,
         rediscover_cooldown: float = 60.0,
         learned_short_heartbeat: bool = False,
+        early_ack_enabled: Callable[[], bool] | None = None,
         control_allowed: Callable[[], bool] | None = None,
         local_now: Callable[[], datetime] = datetime.now,
         connection_factory: ConnectionFactory = _default_open_connection,
@@ -246,6 +282,9 @@ class P9SClient:
         self._heartbeat_mode = "short" if learned_short_heartbeat else "normal"
         self._heartbeat_stalls = 0
         self._heartbeat_retry_after = 0.0
+        self._early_enabled = early_ack_enabled or (lambda: False)
+        self._early_count = 0
+        self._early_trial = False
         self._hb_session: _HeartbeatSession | None = None
         self._hb_history: deque[dict] = deque(maxlen=16)
         self._control_allowed = control_allowed
@@ -290,6 +329,9 @@ class P9SClient:
         return {
             "short_heartbeat": self._heartbeat_mode in ("trial", "short"),
             "mode": self._heartbeat_mode,
+            "early_ack_enabled": self._early_enabled(),
+            "early_disconnects": self._early_count,
+            "early_ack_active": self._early_trial,
             "consecutive_stalls": self._heartbeat_stalls,
             "cooldown_s": round(max(0.0, self._heartbeat_retry_after - monotonic()), 1),
             "current": self._hb_session.snapshot() if self._hb_session else None,
@@ -299,6 +341,9 @@ class P9SClient:
     def _set_heartbeat_mode(self, mode: str) -> None:
         previous = self._heartbeat_mode
         self._heartbeat_mode = mode
+        self._early_count = 0
+        if mode not in ("cmd06_trial", "cmd06"):
+            self._early_trial = False
         self._heartbeat_stalls = 0
         _LOGGER.info("P9S heartbeat reply host=%s: %s -> %s", self.host, previous, mode)
         if (previous == "short") != (mode == "short"):
@@ -307,7 +352,17 @@ class P9SClient:
     def _finish_heartbeat_session(self, session: _HeartbeatSession) -> None:
         """Change wire format only on a natural reconnect, never send a probe."""
         if self._heartbeat_mode == "normal":
-            if monotonic() < self._heartbeat_retry_after or not session.third_beat_timeout():
+            now = monotonic()
+            if (self._early_enabled() and now >= self._heartbeat_retry_after
+                    and session.early_disconnect(now)):
+                self._heartbeat_stalls = 0
+                self._early_count += 1
+                if self._early_count >= 4:
+                    self._early_trial = True
+                    self._set_heartbeat_mode("cmd06_trial")
+                return
+            self._early_count = 0
+            if now < self._heartbeat_retry_after or not session.third_beat_timeout():
                 self._heartbeat_stalls = 0
                 return
             self._heartbeat_stalls += 1
@@ -315,6 +370,14 @@ class P9SClient:
                 self._set_heartbeat_mode("trial")
             return
 
+        if self._early_trial and not self._early_enabled():
+            self._set_heartbeat_mode("normal")
+            return
+        if (self._early_trial and not session.received
+                and session.outcome not in ("rescan", "stopped", "control_reconnect")):
+            self._heartbeat_retry_after = monotonic() + 30 * 60
+            self._set_heartbeat_mode("normal")
+            return
         # Planned closes and sessions without an ACK attempt tell us nothing.
         if not session.received or session.outcome in ("rescan", "stopped", "control_reconnect"):
             return
@@ -511,7 +574,19 @@ class P9SClient:
                     raw[2],
                     raw.hex().upper(),
                 )
+            session = self._hb_session
             writer.write(raw)
+            if session:
+                # Local enqueue, not proof of delivery. Never retain payloads.
+                if raw[4] in (0x08, 0x10) or manual_refresh:
+                    session.control_or_refresh = True
+                if raw[4] == 0x05:
+                    session.login_tx = monotonic()
+                elif raw[4] == 0xFE and session.ready is None:
+                    if session.discovery_first_tx is None:
+                        session.discovery_first_tx = monotonic()
+                    elif session.discovery_second_tx is None:
+                        session.discovery_second_tx = monotonic()
             await writer.drain()
 
     async def async_set_switch(
@@ -1364,6 +1439,10 @@ class P9SClient:
         received = monotonic()
         if session:
             session.last_rx = received
+            if frame.cmd == 0x03 and session.challenge_reply is None:
+                session.challenge_reply = received
+            if session.login_tx is not None and session.first_rx_after_login is None:
+                session.first_rx_after_login = received
         if frame.cmd == 0x04:
             cid = frame.data[:8].hex().upper()
             if len(frame.data) < 8 or cid != self.state.coord_id or (
@@ -1630,6 +1709,11 @@ class P9SClient:
             timeout=5.0,
         )
         self._writer = writer
+        # Never change format on a live socket when the user opts out.
+        if not self._early_enabled():
+            self._early_count = 0
+            if self._early_trial:
+                self._set_heartbeat_mode("normal")
         session = self._hb_session = _HeartbeatSession(monotonic(), mode=self._heartbeat_mode)
         self._last_heartbeat = None
         self._last_live_signal = None

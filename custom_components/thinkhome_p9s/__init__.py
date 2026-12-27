@@ -22,6 +22,7 @@ from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_SHORT_ACK_COORD,
     CONF_COORD_ID,
+    CONF_EARLY_ACK,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
     DEFAULT_PORT,
@@ -445,6 +446,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         expected_coord_id=coord_id or None,
         on_host_changed=_on_host_changed,
         learned_short_heartbeat=bool(coord_id and entry.data.get(CONF_SHORT_ACK_COORD) == coord_id),
+        early_ack_enabled=lambda: entry.options.get(CONF_EARLY_ACK, False) is True,
         control_allowed=lambda: not entry.options.get(CONF_READ_ONLY, False),
         local_now=dt_util.now,
     )
