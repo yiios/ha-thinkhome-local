@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Add ThinkHome Local Gateway",
-        "description": "Connect locally to a ThinkHome gateway (TCP 3030). Devices are discovered automatically after connection.",
+        "description": "Connect locally to a ThinkHome gateway (TCP 3030). Devices are discovered automatically after connection.\n\nNeed Wi-Fi setup? On a Mac, open the [P8S / P9S guide](https://github.com/yiios/ha-thinkhome-local/blob/v1.0.1b1/README.md#smartap) or [download the SmartAP beta](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b1/ThinkHome-SmartAP-macOS-1.0.1b1.zip). Rejoin your home network afterwards.",
         "menu_options": {
           "scan_lan": "Scan LAN for ThinkHome gateways (Recommended)",
           "manual": "Enter gateway IP address manually"
@@ -46,7 +46,7 @@
     "step": {
       "init": {
         "title": "ThinkHome Local Options",
-        "description": "All discovered lighting (P8C), breakers (P9C), central AC (P9X-KT), floor heating (P9X-DN), and motorized curtains (P9X-CL) are controllable by default. Devices are dynamically fetched from the gateway on every connection.",
+        "description": "All discovered lighting (P8C), breakers (P9C), central AC (P9X-KT), floor heating (P9X-DN), and motorized curtains (P9X-CL) are controllable by default. Devices are dynamically fetched from the gateway on every connection.\n\nNeed Wi-Fi setup? On a Mac, open the [P8S / P9S guide](https://github.com/yiios/ha-thinkhome-local/blob/v1.0.1b1/README.md#smartap) or [download the SmartAP beta](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b1/ThinkHome-SmartAP-macOS-1.0.1b1.zip). Rejoin your home network afterwards.",
         "data": {
           "read_only": "Global read-only observation mode (block all control writes)",
           "rescan_now": "Rescan the RS-485 bus now",

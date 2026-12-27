@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'">
+<title>SmartAP 配网图解 · ThinkHome Local</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f5f1;color:#202e31;font:16px/1.7 system-ui,sans-serif}
+main{max-width:900px;margin:auto;padding:36px 20px}header{border-bottom:1px solid #cecfc8;padding-bottom:12px}
+small,a{color:#176458}small{font-weight:650;letter-spacing:.06em}h1,h2,h3{line-height:1.35;margin:12px 0}
+h1{font-size:clamp(28px,5vw,42px)}h2{font-size:23px;margin-top:32px}h3{font-size:19px}
+aside{background:#fff0d8;border-left:4px solid #b86a08;padding:12px 16px;margin-top:20px}
+section{background:white;border-radius:14px;padding:16px;margin-top:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:14px}
+figure{margin:0}img{display:block;width:100%;height:auto;border-radius:8px;background:#fafafa}
+figcaption,footer{font-size:14px;color:#48595a;margin-top:6px}ol{padding-left:1.45em}li{margin:8px 0}
+code{font-size:.94em;overflow-wrap:anywhere;background:#e2ede9;padding:2px 5px;border-radius:4px}
+footer{border-top:1px solid #cecfc8;margin-top:28px;padding:16px 0}
+</style>
+<main>
+<header><small>THINKHOME LOCAL　/　macOS 测试版</small>
+<h1>用 SmartAP 连接家庭 Wi-Fi</h1>
+<p>适用于首次配网或更换路由器。网关已经在线时，直接回 Home Assistant 查找即可。<br>
+<a href="#p8s">P8S 拨片</a>　·　<a href="#p9s">P9S 顶部按键</a>　·　<a href="#write">写入前核对</a></p></header>
+<aside>脚本仅通过模拟测试，P8S 和 P9S 均待真机验收。无线设置会通过热点明文传输。请在可信现场只开启一台待配设备，无法确认目标时取消。操作配电箱请由合格人员断电验电，装回挡板后再送电。</aside>
+<h2>1　先在 Mac 上准备好脚本</h2>
+<p>保留整个解压目录。在终端输入 <code>python3 </code>，留一个空格，将同目录的 <code>SmartAP.command</code> 拖进终端并按回车。使用 Python 3.9 或更高版本，无需安装第三方包。按提示输入家庭 Wi-Fi 名称。</p>
+<p>仅支持 WPA2-Personal / AES。名称 1–32 个字符，密码 8–63 个字符，均限可打印 ASCII，不含逗号。请勿填写 SmartAP 作为家庭网络。</p>
+<h2>2　按型号开启热点</h2>
+<p>如果目标网关已经发出 SmartAP 热点，跳到第 3 步。请以机身标识为准，实物与图示不符时请停下核对型号。</p>
+<section id="p8s"><h3>P8S　将两个拨片拨向 ON</h3>
+<div class="grid">
+<figure><img src="images/p8ds_bopian.png" alt="侧挡板下，两个拨片均朝 ON"><figcaption>① 打开侧挡板，找到接口旁的两个拨片。按 ON 字样确定方向。</figcaption></figure>
+<figure><img src="images/power.png" alt="恢复设备供电示意"><figcaption>② 确认挡板已装回、电气防护已恢复，再送电。</figcaption></figure>
+<figure><img src="images/p8ds_smartap.gif" alt="P 系列指示灯间歇闪烁"><figcaption>③ 等待指示灯间歇性闪烁，在 Mac 上查看是否出现 SmartAP。</figcaption></figure>
+</div><p>原厂 App 在 P8S 流程中使用 P8DS 共用示意图。断电操作是安全建议，未确认重新上电为触发热点的必要条件。</p></section>
+<section id="p9s"><h3>P9S　观察顶部按键和灯态</h3>
+<div class="grid"><figure><img src="images/p9s_smartap.gif" alt="P9S 顶部按键及切换灯态"></figure>
+<p>仅适用于与图示一致的 P9S。长按顶部按键约 8 秒，绿灯频闪时松开。等待红灯常亮、绿灯间歇闪烁。<br><br>切换联网方式可能导致网关暂时离线。P8S 请看上方拨片图。</p></div></section>
+<h2 id="write">3　核对热点，再写入</h2>
+<section class="grid">
+<figure><img src="images/icon2.gif" alt="连接网关临时热点示意"><figcaption>在 Mac 的 Wi-Fi 菜单连接 SmartAP，再回终端按回车。此时没有互联网属于正常现象。</figcaption></figure>
+<figure><img src="images/icon3.gif" alt="原厂 App 联网状态示意"><figcaption>按终端提示核对家庭网络、网卡和模块 MAC。确认后输入模块 MAC 末四位，再输入家庭 Wi-Fi 密码。图为原厂手机示意，脚本在 Mac 本地运行，无需云端账号。</figcaption></figure>
+</section>
+<p>热点 BSSID、模块 MAC 和网关编号可能不同。无法核对时直接回车取消。脚本只向 SmartAP 的预期地址 10.10.100.254 发送配网请求，无法识别热点或模块时会停止。若中途失败，部分设置可能已生效，请先检查网关再重试。</p>
+<h2>4　切回家庭网络并验证</h2>
+<p>看到“已请求重启”后，在 Mac 上切回家庭 Wi-Fi。到路由器的无线客户端列表核对设备。仅凭热点消失无法判断成功。</p>
+<p>已有网关请保留原条目，检查是否恢复。首次添加请在 HA 的「设置 → 设备与服务 → 添加集成」中搜索 ThinkHome Local，再选择自动扫描或手动输入 IP。P8S 的 HA 控制能力仍需另行验证。</p>
+<footer>图示来自 ThinkHome Android App 的配网引导，相关权利归原权利人。此页面可离线打开，不收集或提交网络信息。</footer>
+</main>
+</html>

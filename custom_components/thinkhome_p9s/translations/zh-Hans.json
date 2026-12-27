@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "添加 ThinkHome 本地网关",
-        "description": "纯局域网直连，无需导出 App 沙盒、无需厂商云端、无需静态 IP。添加后直接从网关实时动态获取全屋设备，不固化设备清单。",
+        "description": "纯局域网直连，无需导出 App 沙盒、无需厂商云端、无需静态 IP。添加后直接从网关实时动态获取全屋设备，不固化设备清单。\n\n网关还没连上 Wi-Fi？在 Mac 上查看 [P8S / P9S 配网图解](https://github.com/yiios/ha-thinkhome-local/blob/v1.0.1b1/README.md#smartap) 或 [下载 SmartAP 测试脚本](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b1/ThinkHome-SmartAP-macOS-1.0.1b1.zip)。配网后切回家庭网络。",
         "menu_options": {
           "scan_lan": "自动扫描局域网内的网关（推荐）",
           "manual": "手动输入网关的局域网 IP"
@@ -46,7 +46,7 @@
     "step": {
       "init": {
         "title": "ThinkHome Local 运行选项",
-        "description": "所有动态发现的灯光（P8C）、断路器（P9C）、中央空调（P9X-KT）、地暖（P9X-DN）与电动窗帘（P9X-CL）默认均可直接控制；每次连上网关都会自动从总线实时同步全部设备，也可在此手动触发重扫。",
+        "description": "所有动态发现的灯光（P8C）、断路器（P9C）、中央空调（P9X-KT）、地暖（P9X-DN）与电动窗帘（P9X-CL）默认均可直接控制；每次连上网关都会自动从总线实时同步全部设备，也可在此手动触发重扫。\n\n网关还没连上 Wi-Fi？在 Mac 上查看 [P8S / P9S 配网图解](https://github.com/yiios/ha-thinkhome-local/blob/v1.0.1b1/README.md#smartap) 或 [下载 SmartAP 测试脚本](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b1/ThinkHome-SmartAP-macOS-1.0.1b1.zip)。配网后切回家庭网络。",
         "data": {
           "read_only": "全局只读观测模式（开启后禁止所有设备控制写入）",
           "rescan_now": "立即重新扫描整个总线",
