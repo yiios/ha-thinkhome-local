@@ -59,7 +59,7 @@ https://github.com/yiios/ha-thinkhome-local
 
 网关已连上家庭网络时跳过此节。请先确认有线连接和路由器客户端列表。首次配网或换路由器时，在现场有无线网卡的电脑下载对应离线包，全部解压后打开 `guide.html`。无需升级 HA 即可单独使用助手。
 
-- [Windows 10 / 11 离线包](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b2/ThinkHome-SmartAP-Windows-1.0.1b2.zip)　需要 .NET Framework 4.8，双击 `SmartAP.exe`。程序未签名。[构建与测试](tools/SmartAP.Windows/README.md)
+- [Windows 10 / 11 离线包（含 LTSC）](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b2/ThinkHome-SmartAP-Windows-1.0.1b2.zip)　需要可用的 Wi-Fi 网卡和 .NET Framework 4.7.2 或更高版本。完整解压后先看 `guide.html`，再双击 `SmartAP.exe`。程序未签名。[构建与测试](tools/SmartAP.Windows/README.md)
 - [macOS 离线包](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b2/ThinkHome-SmartAP-macOS-1.0.1b2.zip)　需要 Python 3.9 或更高版本，按图解运行 `SmartAP.command`。
 
 切到 SmartAP 可能中断远程协助，请现场人员提前打开离线图解。HA 集成内提供下载链接，Windows 程序单独分发。

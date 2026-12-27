@@ -25,8 +25,8 @@ footer{border-top:1px solid #cecfc8;margin-top:28px;padding:16px 0}
 <aside>配网流程仅通过模拟测试，P8S 和 P9S 均待真机验收。无线设置会通过热点明文传输。请在可信现场只开启一台待配设备，无法确认目标时取消。操作配电箱请由合格人员断电验电，装回挡板后再送电。</aside>
 <h2>1　在切换网络前准备好电脑</h2>
 <p>请先核实有线连接和路由器客户端列表。已接入家庭网络时，无需改动拨片或重新配网。仅凭 HA 未发现设备，无法判断设备离线。</p>
-<section><h3>Windows 10 / 11</h3>
-<p>需要可用的 Wi-Fi 网卡和 .NET Framework 4.8。将 Windows 离线包全部解压，双击 <code>SmartAP.exe</code>，填写家庭 Wi-Fi 名称。程序未签名，若系统阻止运行请联系安装人员核对发布来源，不要关闭安全防护。</p>
+<section><h3>Windows 10（含 LTSC）/ 11</h3>
+<p>需要可用的 Wi-Fi 网卡和 .NET Framework 4.7.2 或更高版本。将 Windows 离线包全部解压，双击 <code>SmartAP.exe</code>，填写家庭 Wi-Fi 名称。程序未签名，若系统阻止运行请联系安装人员核对发布来源，不要关闭安全防护。</p>
 <p><strong>远程协助可能中断。</strong> 请保留本页。若电脑通过 Wi-Fi 上网，切换到 SmartAP 后请由现场人员继续操作。结束后重新连上家庭 Wi-Fi 即可恢复上网。</p></section>
 <section><h3>macOS</h3><p>在 Mac 离线包中打开终端，输入 <code>python3 </code>，留一个空格，将同目录的 <code>SmartAP.command</code> 拖进终端并按回车。使用 Python 3.9 或更高版本，无需安装第三方包。按提示输入家庭 Wi-Fi 名称。</p></section>
 <p>仅支持 WPA2-Personal / AES。名称 1–32 个字符，密码 8–63 个字符，均限可打印 ASCII，不含逗号。请勿填写 SmartAP 作为家庭网络。</p>
