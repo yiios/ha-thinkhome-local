@@ -1,0 +1,78 @@
+custom_components/thinkhome_p9s/client.py
+  b947bafb03e9500d 577
+custom_components/thinkhome_p9s/manifest.json
+  adb50dc8f232a315 10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "0d62932fc2aa879b5a4ade4a43a3ef4ab31b3a8f",
+  "prompts": {
+    "adb50dc8f232a315": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a882-9862-77b0-b30b-929831b06188",
+        "model": "ccs-openai/gpt-6.3-astra"
+      },
+      "human_author": "yiios",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 244,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "tests/test_thinkhome_p9s.py": {
+          "accepted_lines": 14
+        },
+        "custom_components/thinkhome_p9s/manifest.json": {
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/translations/en.json": {
+          "accepted_lines": 25
+        },
+        "custom_components/thinkhome_p9s/__init__.py": {
+          "accepted_lines": 22
+        },
+        "custom_components/thinkhome_p9s/client.py": {
+          "accepted_lines": 17
+        },
+        "custom_components/thinkhome_p9s/config_flow.py": {
+          "accepted_lines": 112
+        },
+        "custom_components/thinkhome_p9s/translations/zh-Hans.json": {
+          "accepted_lines": 28
+        },
+        "custom_components/thinkhome_p9s/strings.json": {
+          "accepted_lines": 25
+        }
+      }
+    },
+    "b947bafb03e9500d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a209-6781-75c2-bc13-9690b7bb6601",
+        "model": "ccs-openai/gpt-6.3-astra"
+      },
+      "human_author": "yiios",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 264,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "custom_components/thinkhome_p9s/client.py": {
+          "accepted_lines": 151
+        },
+        "tests/test_thinkhome_p9s.py": {
+          "accepted_lines": 46
+        },
+        "custom_components/thinkhome_p9s/const.py": {
+          "accepted_lines": 20
+        },
+        "custom_components/thinkhome_p9s/__init__.py": {
+          "accepted_lines": 47
+        }
+      }
+    }
+  }
+}
