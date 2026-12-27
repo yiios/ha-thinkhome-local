@@ -17,3 +17,7 @@ Thumbs.db
 *.log
 *.pcap
 *.pcapng
+
+# .NET build output
+[Bb]in/
+[Oo]bj/

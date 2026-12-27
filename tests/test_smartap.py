@@ -114,4 +114,6 @@ class SmartAPTests(unittest.TestCase):
             for group, step in [("config", "user"), ("options", "init")]:
                 desc = data[group]["step"][step]["description"]
                 self.assertIn("README.md#smartap", desc)
-                self.assertIn("ThinkHome-SmartAP-macOS-1.0.1b1.zip", desc)
+                version = json.loads((COMPONENT / "manifest.json").read_text())["version"]
+                for system in ("Windows", "macOS"):
+                    self.assertIn(f"releases/download/v{version}/ThinkHome-SmartAP-{system}-{version}.zip", desc)

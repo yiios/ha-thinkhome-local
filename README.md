@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-1.0.1b1-orange.svg" alt="Version 1.0.1b1" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-1.0.1b2-orange.svg" alt="Version 1.0.1b2" /></a>
   <a href="https://github.com/yiios/ha-thinkhome-local/stargazers"><img src="https://img.shields.io/github/stars/yiios/ha-thinkhome-local?style=flat&amp;logo=github" alt="GitHub Star 数" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
@@ -30,7 +30,7 @@
 
 **安装要求：** 已接好总线设备的 ThinkHome P9S 网关，Home Assistant（HA）2024.1.0 或更高版本。建议 HA 和网关在同一网段。
 
-**当前测试版为 1.0.1b1。** 从旧版升级请先看[升级提醒](#升级提醒)，无需重新添加网关。
+**当前测试版为 1.0.1b2。** 从旧版升级请先看[升级提醒](#升级提醒)，无需重新添加网关。
 
 ## 快速安装
 
@@ -57,9 +57,14 @@ https://github.com/yiios/ha-thinkhome-local
 
 ### SmartAP 无线配网（可选）
 
-网关已连上家庭网络时跳过此节。首次配网或换路由器时，请先在 Mac 上[下载离线配网包](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b1/ThinkHome-SmartAP-macOS-1.0.1b1.zip)，解压后打开 `guide.html`。插件目录 `custom_components/thinkhome_p9s/smartap/` 也包含同一份脚本和图解。
+网关已连上家庭网络时跳过此节。请先确认有线连接和路由器客户端列表。首次配网或换路由器时，在现场有无线网卡的电脑下载对应离线包，全部解压后打开 `guide.html`。无需升级 HA 即可单独使用助手。
 
-**测试范围**　脚本仅通过模拟验证，P8S、P9S 尚未完成真机验收。只支持 WPA2-Personal / AES，SSID 和密码限不含逗号的可打印 ASCII。请在可信现场操作，热点内明文传输。涉及配电箱时请由合格人员断电验电，装回挡板后再送电。
+- [Windows 10 / 11 离线包](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b2/ThinkHome-SmartAP-Windows-1.0.1b2.zip)　需要 .NET Framework 4.8，双击 `SmartAP.exe`。程序未签名。[构建与测试](tools/SmartAP.Windows/README.md)
+- [macOS 离线包](https://github.com/yiios/ha-thinkhome-local/releases/download/v1.0.1b2/ThinkHome-SmartAP-macOS-1.0.1b2.zip)　需要 Python 3.9 或更高版本，按图解运行 `SmartAP.command`。
+
+切到 SmartAP 可能中断远程协助，请现场人员提前打开离线图解。HA 集成内提供下载链接，Windows 程序单独分发。
+
+**测试范围**　配网助手仅通过模拟验证，P8S、P9S 尚未完成真机验收。只支持 WPA2-Personal / AES，SSID 和密码限不含逗号的可打印 ASCII。请在可信现场操作，热点内明文传输。涉及配电箱时请由合格人员断电验电，装回挡板后再送电。
 
 | P8S · 侧面两个拨片拨向 ON | P8S · 等待指示灯间歇闪烁 | P9S · 顶部按键约 8 秒 |
 | --- | --- | --- |
@@ -67,8 +72,8 @@ https://github.com/yiios/ha-thinkhome-local
 
 图示来自 ThinkHome Android App，权利归原权利人。P8S 使用 P 系列共用图。P9S 绿灯频闪时松开按键，等到红灯常亮、绿灯间歇闪烁。实物不符时请停下核实。
 
-1. 在 Mac 终端用 Python 3.9 或更高版本运行 `SmartAP.command`，输入家庭 Wi-Fi 名称。仅开启目标设备的热点。
-2. 在 Mac 上连接 SmartAP，再按回车。核对设备标签或现场记录中的模块 MAC，确认末四位后输入家庭 Wi-Fi 密码。无法确认请直接回车取消。HA 不接收 Wi-Fi 密码。
+1. 启动对应平台的助手，输入家庭 Wi-Fi 名称。仅开启目标设备的热点。
+2. 在电脑上连接 SmartAP，Windows 点击「识别网关」，Mac 按回车。核对设备标签或现场记录中的模块 MAC，确认末四位后输入家庭 Wi-Fi 密码。无法确认请直接回车取消。HA 不接收 Wi-Fi 密码。
 3. 收到重启请求提示后切回家庭网络，在路由器无线客户端列表确认入网。已添加过的网关请先检查原条目。首次添加继续下一步。P8S 的 HA 控制兼容性仍待验证。
 
 ### 第二步：添加网关
