@@ -5,6 +5,8 @@ while hot-adding Dimmer/CCT (`dim_{n}`) and RGBW (`rgbw_{route}`) entities dynam
 """
 from __future__ import annotations
 
+import asyncio
+from itertools import chain
 from typing import Any
 
 from homeassistant.components.light import (
@@ -33,6 +35,7 @@ from .const import (
     PANEL_HW_TYPES,
     PANEL_OP_BG_COLOR,
     PANEL_OP_IND_COLOR,
+    DiscoveredTerminal,
 )
 from .entity import ThinkHomeEntity
 from .protocol import DIM_GROUP_MAX_KELVIN, DIM_GROUP_MIN_KELVIN, DimmerState, RGBWState, panel_rgb_8to7
@@ -51,59 +54,75 @@ class DynamicLightManager:
         self._created: set[tuple[str, int]] = set()
         self._group_created: set[tuple[str, int]] = set()
         self._dimmer_created: set[tuple[str, int]] = set()
+        self._pending_models: dict[str, asyncio.TimerHandle | None] = {}
         self._rgbw_created: set[tuple[str, int]] = set()
         self._panel_lights_created = False
+
+    def _wait_for_model(self, term: DiscoveredTerminal) -> bool:
+        """P4DC brightness and relay echoes can precede the model report."""
+        tid = term.tid
+        if term.hw_type is not None:
+            if timer := self._pending_models.pop(tid, None):
+                timer.cancel()
+            return False
+        if not term.dimmer_channels and len(term.switch_channels) < 2:
+            return False
+        if tid not in self._pending_models:
+            self._pending_models[tid] = asyncio.get_running_loop().call_later(
+                self._runtime.client.discovery_window, self._model_timeout, tid
+            )
+        return self._pending_models[tid] is not None
+
+    def _model_timeout(self, tid: str) -> None:
+        self._pending_models[tid] = None
+        self.sync_live_entities()
+
+    def cancel_pending_models(self) -> None:
+        for timer in self._pending_models.values():
+            if timer is not None:
+                timer.cancel()
+        self._pending_models.clear()
 
     def sync_live_entities(self) -> list[LightEntity]:
         new_entities: list[LightEntity] = []
         st = self._runtime.client.state
 
         for tid, term in list(self._runtime.terminals.items()):
-            # 1. Relay / ON-OFF lights (0x11)
+            if self._wait_for_model(term):
+                continue
+
             if term.hw_type in (HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A):
-                for ch in range(1, 9):
-                    key = (tid, ch)
-                    if key not in self._created:
-                        self._created.add(key)
-                        new_entities.append(ThinkHomeLight(self._runtime, tid, ch))
-            elif (
-                term.hw_type != HW_TYPE_P4DC
-                and term.hw_type not in BREAKER_HW_TYPES
-                and len(term.switch_channels) > 1
-            ):
-                for ch in sorted(term.switch_channels):
-                    key = (tid, ch)
-                    if key not in self._created:
-                        self._created.add(key)
-                        new_entities.append(ThinkHomeLight(self._runtime, tid, ch))
+                relays = range(1, 9)
+            elif term.hw_type == HW_TYPE_P4DC or term.hw_type in BREAKER_HW_TYPES:
+                relays = ()
+            else:
+                relays = sorted(term.switch_channels) if len(term.switch_channels) > 1 else ()
+            for ch in relays:
+                if (tid, ch) not in self._created:
+                    self._created.add((tid, ch))
+                    new_entities.append(ThinkHomeLight(self._runtime, tid, ch))
 
-            # Seed fixed channels on the hardware report, even before the first brightness poll.
-            if term.hw_type in DIMMER_HW_TYPES and term.profile is not None:
-                for ch in range(1, term.profile.channels + 1):
-                    if (tid, ch) not in self._dimmer_created:
-                        self._dimmer_created.add((tid, ch))
-                        new_entities.append(
-                            ThinkHomeDimmerLight(
-                                self._runtime, tid, ch, supports_cct=term.hw_type == HW_TYPE_DIMMER_CCT
-                            )
-                        )
+            # Seed fixed channels first, then add routes reported by DALI or unknown models.
+            profile = term.profile if term.hw_type in DIMMER_HW_TYPES else None
+            fixed = range(1, profile.channels + 1) if profile else range(0)
+            for ch in chain(fixed, term.dimmer_channels):
+                if (tid, ch) in self._dimmer_created:
+                    continue
+                self._dimmer_created.add((tid, ch))
+                if ch in fixed:
+                    supports_cct = term.hw_type == HW_TYPE_DIMMER_CCT
+                else:
+                    supports_cct = st.dimmers[tid, ch].cct_kelvin is not None or (
+                        profile is not None and term.hw_type != HW_TYPE_P4DC
+                    )
+                new_entities.append(ThinkHomeDimmerLight(self._runtime, tid, ch, supports_cct=supports_cct))
 
-            # 3. Seed known RGBW hardware routes (0x19 / 0x000D)
+            # Seed known RGBW hardware routes (0x19 / 0x000D)
             if term.hw_type == HW_TYPE_RGBW_2CH:
                 for rt in (1, 2):
                     if (tid, rt) not in self._rgbw_created:
                         self._rgbw_created.add((tid, rt))
                         new_entities.append(ThinkHomeRGBWLight(self._runtime, tid, rt))
-
-        # Live-reported 0x12 dimmers (DALI / unknown hw_type)
-        for (tid, ch), dm in list(st.dimmers.items()):
-            if (tid, ch) not in self._dimmer_created:
-                self._dimmer_created.add((tid, ch))
-                term = self._runtime.terminals.get(tid)
-                supports_cct = dm.cct_kelvin is not None or (
-                    term is not None and term.hw_type in DIMMER_HW_TYPES and term.hw_type != HW_TYPE_P4DC
-                )
-                new_entities.append(ThinkHomeDimmerLight(self._runtime, tid, ch, supports_cct=supports_cct))
 
         for key, group in st.dimmer_groups.items():
             if group.confirmed and key not in self._group_created:
@@ -116,7 +135,7 @@ class DynamicLightManager:
                 self._rgbw_created.add((tid, rt))
                 new_entities.append(ThinkHomeRGBWLight(self._runtime, tid, rt))
 
-        # 4. Global K8pro panel backlight & indicator RGB config lights (0x62 op=0xA4/0xA5)
+        # Global K8pro panel backlight & indicator RGB config lights (0x62 op=0xA4/0xA5)
         if not self._panel_lights_created:
             has_panel = (
                 st.panel_global.bg_rgb is not None
@@ -161,6 +180,7 @@ async def async_setup_entry(
     manager = DynamicLightManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)
+    entry.async_on_unload(manager.cancel_pending_models)
     manager.sync_live_entities()
 
 
@@ -289,6 +309,11 @@ class ThinkHomeDimmerLight(ThinkHomeEntity, LightEntity):
         self._channel = channel
         self._supports_cct = supports_cct
         self._attr_name = f"调光灯 CH{channel}"
+        # Only P4DC has a dedicated percentage slider for each channel.
+        term = runtime.terminals.get(self._tid)
+        self._attr_entity_registry_enabled_default = not (
+            term is not None and term.hw_type == HW_TYPE_P4DC and 1 <= channel <= 4
+        )
         if supports_cct:
             self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
             self._attr_color_mode = ColorMode.COLOR_TEMP

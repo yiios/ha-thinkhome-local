@@ -6,11 +6,37 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
-from .const import HW_TYPE_P4DC
+from .const import DOMAIN, HW_TYPE_P4DC
 from .entity import ThinkHomeEntity
+
+_MIGRATED = "p4dc_slider_migrated"
+
+
+def _migrate_channel_entity(
+    hass: HomeAssistant, entry_id: str, tid: str, domain: str, suffix: str,
+) -> None:
+    """Enable the old slider before registration, retire its light after registration."""
+    registry = er.async_get(hass)
+    uid = f"{DOMAIN}_{tid.lower()}_{suffix}"
+    entity_id = registry.async_get_entity_id(domain, DOMAIN, uid)
+    row = registry.async_get(entity_id) if entity_id else None
+    if row is None or row.config_entry_id != entry_id:
+        return
+    if domain == "number":
+        if row.disabled_by not in (er.RegistryEntryDisabler.USER, er.RegistryEntryDisabler.INTEGRATION):
+            return
+        if row.options.get(DOMAIN, {}).get(_MIGRATED):
+            return
+        disabled_by = None
+    elif domain == "light" and row.disabled_by is None:
+        disabled_by = er.RegistryEntryDisabler.INTEGRATION
+    else:
+        return
+    registry.async_update_entity(row.entity_id, disabled_by=disabled_by)
 
 
 async def async_setup_entry(
@@ -24,7 +50,11 @@ async def async_setup_entry(
             if tid in created or term.hw_type != HW_TYPE_P4DC:
                 continue
             created.add(tid)
-            async_add_entities([P4DCBrightness(runtime, tid, ch) for ch in range(1, 5)])
+            sliders = [P4DCBrightness(runtime, tid, ch) for ch in range(1, 5)]
+            for ch in range(1, 5):
+                # Disabled numbers never reach async_added_to_hass.
+                _migrate_channel_entity(hass, entry.entry_id, tid, "number", f"brightness_pct_{ch}")
+            async_add_entities(sliders)
 
     entry.async_on_unload(runtime.client.add_listener(add_sliders))
     add_sliders()
@@ -44,6 +74,19 @@ class P4DCBrightness(ThinkHomeEntity, NumberEntity):
         super().__init__(runtime, tid, f"brightness_pct_{channel}")
         self._channel = channel
         self._attr_name = f"亮度 CH{channel}"
+
+    async def async_added_to_hass(self) -> None:
+        """Retire the duplicate light only once its replacement is active."""
+        await super().async_added_to_hass()
+        slider = self.registry_entry
+        if slider is None or not slider.config_entry_id:
+            return
+        options = slider.options.get(DOMAIN, {})
+        if options.get(_MIGRATED):
+            return
+        _migrate_channel_entity(self.hass, slider.config_entry_id, self._tid, "light", f"dim_{self._channel}")
+        # Mark new sliders too, so re-enabling a light survives future reloads.
+        er.async_get(self.hass).async_update_entity_options(slider.entity_id, DOMAIN, {**options, _MIGRATED: True})
 
     @property
     def native_value(self) -> int | None:

@@ -119,7 +119,7 @@ def _install_ha_stubs() -> None:
     ha_dr.DeviceInfo = dict
 
     ha_er = mkmod("homeassistant.helpers.entity_registry")
-    ha_er.async_get = lambda hass: None
+    ha_er.async_get = lambda hass: types.SimpleNamespace(async_get_entity_id=lambda *args: None)
     ha_er.async_entries_for_config_entry = lambda reg, entry_id: []
 
     ha_ent = mkmod("homeassistant.helpers.entity")
@@ -2019,6 +2019,7 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lights), 4)
         for ch, entity in enumerate(lights, 1):
             self.assertEqual(entity._attr_unique_id, f"thinkhome_p9s_{tid.lower()}_dim_{ch}")
+            self.assertFalse(entity._attr_entity_registry_enabled_default)
             self.assertEqual(entity._attr_supported_color_modes, {light.ColorMode.BRIGHTNESS})
             self.assertIsNone(entity.brightness)
 
@@ -2043,10 +2044,14 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         # A second unit can send its first brightness value before its hardware report.
         tid = "041BE90000000002"
         await report(0x90, "FFFE01811200000400000064")
+        await report(0x90, "FFFE01811100000100000000")
+        await report(0x90, "FFFE01811100000200000000")
+        self.assertEqual(len(lights), 4)
         await report(7, "000506001801071802")
         self.assertEqual(len({e._attr_unique_id for e in lights}), 8)
         self.assertEqual(len(lights), 8)
-        self.assertEqual(lights[4].brightness, 255)
+        self.assertFalse(any(e._attr_entity_registry_enabled_default for e in lights))
+        self.assertEqual(lights[7].brightness, 255)
         self.assertEqual(lights[3].brightness, 0)
 
     async def test_p4dc_direct_sliders_and_on_restore_each_channel(self):
@@ -2083,6 +2088,7 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
 
         await report(t1, 0x90, "FFFE01811200000400000025")
         self.assertFalse(sliders)
+        self.assertFalse(lights)
         for tid in (t1, t1, t2):
             await report(tid, 7, "000506001801071801")
         self.assertEqual(len(sliders), 8)
@@ -2100,6 +2106,13 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
                 check_tx(t1, ch, pct)
         # Writes alone must not overwrite confirmed state or the restore value.
         self.assertEqual(sliders[3].native_value, 37)
+        for pct in (0, 1, 100, 37):
+            await sliders[3].async_set_native_value(pct)
+            check_tx(t1, 4, pct)
+            await report(t1, 0x90, f"FFFE011112000004000000{pct:02X}")
+            self.assertEqual(sliders[3].native_value, pct)
+            self.assertEqual(ch4.is_on, pct > 0)
+            self.assertIsNone(sliders[7].native_value)
         await ch4.async_turn_off()
         check_tx(t1, 4, 0)
         await report(t1, 0x90, "FFFE01111200000400000000")
@@ -2148,8 +2161,56 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
             types.SimpleNamespace(data={DOMAIN: {"test": runtime}}),
             types.SimpleNamespace(entry_id="test", async_on_unload=lambda fn: None), sliders.extend)
         self.assertFalse(sliders)
-        await light.ThinkHomeDimmerLight(runtime, tid, 1).async_turn_on()
+        entity = light.ThinkHomeDimmerLight(runtime, tid, 1)
+        self.assertTrue(entity._attr_entity_registry_enabled_default)
+        await entity.async_turn_on()
         client.async_set_dimmer_brightness.assert_awaited_once_with(tid, 1, 20, wait_ack=False)
+
+    async def test_fixed_and_reported_dimmer_channels_register_once(self):
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime, light
+        from custom_components.thinkhome_p9s.const import HW_TYPE_DIMMER_CCT, HW_TYPE_DIMMER_DALI
+
+        client = P9SClient("192.0.2.1")
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        manager = light.DynamicLightManager(runtime, lambda _: None)
+        cct, dali = "041BE90000000004", "041BE90000000005"
+        for tid, model, channel in ((cct, HW_TYPE_DIMMER_CCT, 2), (dali, HW_TYPE_DIMMER_DALI, 7)):
+            client.state._ensure_discovered(tid).hw_type = model
+            raw = build_5a(0, 0x90, bytes.fromhex(tid + f"FFFE0181120000{channel:02X}00000032"))
+            client.state.apply_frame(StreamParser5A().feed(raw)[0])
+
+        lights = manager.sync_live_entities()
+        self.assertEqual([(e._tid, e._channel) for e in lights], [(cct, 1), (cct, 2), (dali, 7)])
+        self.assertEqual([e.brightness for e in lights], [None, 128, 128])
+        for entity in lights:
+            self.assertTrue(entity._attr_entity_registry_enabled_default)
+            self.assertEqual(entity._attr_supported_color_modes, {light.ColorMode.COLOR_TEMP})
+        self.assertFalse(manager.sync_live_entities())
+
+    async def test_unidentified_dimmer_fallback_and_unload(self):
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, light
+
+        client = P9SClient("192.0.2.1", discovery_window=0)
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        tid = "041BE90000000003"
+        raw = build_5a(0, 0x90, bytes.fromhex(tid + "FFFE01811200000400000064"))
+        client.state.apply_frame(StreamParser5A().feed(raw)[0])
+        hass = types.SimpleNamespace(data={DOMAIN: {"test": runtime}})
+        cleanup, lights = [], []
+        entry = types.SimpleNamespace(entry_id="test", async_on_unload=cleanup.append)
+        await light.async_setup_entry(hass, entry, lights.extend)
+        for unsubscribe in cleanup:
+            unsubscribe()
+        await asyncio.sleep(0.01)
+        self.assertFalse(lights)
+        cleanup.clear()
+        await light.async_setup_entry(hass, entry, lights.extend)
+        await asyncio.sleep(0.01)
+        entity, = lights
+        self.assertTrue(entity._attr_entity_registry_enabled_default)
+        self.assertEqual(entity.brightness, 255)
+        for unsubscribe in cleanup:
+            unsubscribe()
 
     async def test_legacy_auto_clock_option_cannot_override_read_only(self) -> None:
         from unittest.mock import AsyncMock
