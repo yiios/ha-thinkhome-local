@@ -1,0 +1,98 @@
+custom_components/thinkhome_p9s/config_flow.py
+  adb50dc8f232a315 628
+custom_components/thinkhome_p9s/strings.json
+  adb50dc8f232a315 161
+custom_components/thinkhome_p9s/translations/en.json
+  adb50dc8f232a315 161
+custom_components/thinkhome_p9s/translations/zh-Hans.json
+  adb50dc8f232a315 161
+custom_components/thinkhome_p9s/__init__.py
+  adb50dc8f232a315 30,1198-1199,1236-1238,1240-1242,1323-1328
+custom_components/thinkhome_p9s/panel_settings.js
+  adb50dc8f232a315 279
+custom_components/thinkhome_p9s/manifest.json
+  adb50dc8f232a315 10
+custom_components/thinkhome_p9s/const.py
+  adb50dc8f232a315 20
+custom_components/thinkhome_p9s/client.py
+  adb50dc8f232a315 283,310,313-327,386-387,402-406,409-433,442,455,460-461,469-470,2252-2253,2278-2280
+tests/test_gateway_continuity.py
+  adb50dc8f232a315 92-227
+tests/test_thinkhome_p9s.py
+  adb50dc8f232a315 994,997,1000,1003,1005,1012-1013,1022,1042,1128-1130,1212,1232-1233
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.2.8-ntes.10",
+  "base_commit_sha": "8f85cdbaaaa6522a1abdb802f27c6673078a0612",
+  "prompts": {
+    "adb50dc8f232a315": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a882-9862-77b0-b30b-929831b06188",
+        "model": "ccs-openai/gpt-6.3-astra"
+      },
+      "human_author": "yiios",
+      "messages": [],
+      "total_additions": 234,
+      "total_deletions": 23,
+      "accepted_lines": 234,
+      "overriden_lines": 0,
+      "per_file_stats": {
+        "tests/test_thinkhome_p9s.py": {
+          "additions": 15,
+          "deletions": 9,
+          "accepted_lines": 15
+        },
+        "custom_components/thinkhome_p9s/translations/zh-Hans.json": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/strings.json": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/translations/en.json": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/panel_settings.js": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/const.py": {
+          "additions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/config_flow.py": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/manifest.json": {
+          "additions": 1,
+          "deletions": 1,
+          "accepted_lines": 1
+        },
+        "custom_components/thinkhome_p9s/__init__.py": {
+          "additions": 15,
+          "deletions": 1,
+          "accepted_lines": 15
+        },
+        "custom_components/thinkhome_p9s/client.py": {
+          "additions": 61,
+          "deletions": 7,
+          "accepted_lines": 61
+        },
+        "tests/test_gateway_continuity.py": {
+          "additions": 136,
+          "accepted_lines": 136
+        }
+      }
+    }
+  }
+}
