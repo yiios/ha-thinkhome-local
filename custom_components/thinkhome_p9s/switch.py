@@ -27,7 +27,7 @@ from .const import (
     PANEL_ITEM_TEMP,
     PANEL_ITEM_TIME,
 )
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 
 
 _PANEL_DISPLAY_ITEMS: tuple[tuple[int, str, str, str], ...] = (
@@ -91,6 +91,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "switch", async_add_entities)
     manager = DynamicSwitchManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)

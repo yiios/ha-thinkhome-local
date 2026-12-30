@@ -12,16 +12,17 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
 
-from .socket_repair import Module, RepairError, backup, target
-from . import commit_endpoint, gateway_discovery, gateway_entry_title, new_search
+from . import commit_endpoint, gateway_discovery, gateway_entry_title, new_search, panel_flow
 from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_COORD_ID,
+    CONF_EARLY_ACK,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
     DEFAULT_PORT,
     DOMAIN,
 )
+from .socket_repair import Module, RepairError, backup, target
 
 
 def _address_schema(host="", port=DEFAULT_PORT, *, assist=False):
@@ -569,30 +570,51 @@ class ThinkHomeP9SConfigFlow(_ModuleRepair, config_entries.ConfigFlow, domain=DO
         return ThinkHomeP9SOptionsFlow(config_entry)
 
 
-class ThinkHomeP9SOptionsFlow(config_entries.OptionsFlow):
+class ThinkHomeP9SOptionsFlow(panel_flow.PanelFlow, config_entries.OptionsFlow):
     """Runtime options: optional global read-only switch and on-demand live RS-485 re-scan."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._entry = config_entry
         self._removed = False
+        self._init_seen = False
 
     @callback
     def async_remove(self):
         self._removed = True
+        self._editor = None
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
+        # Only the initial request may select a device. A GET reopens the
+        # current form and must never redirect an existing options flow.
+        if not self._init_seen:
+            self._init_seen = True
+            if user_input is None and getattr(self, "hass", None) is not None:
+                query = getattr(panel_flow._current_request(), "query", {})
+                ids = [value for key, value in query.items() if key == "thinkhome_panel"]
+                if ids:
+                    if len(ids) != 1 or not isinstance(ids[0], str) or not ids[0] or ids[0] != ids[0].strip():
+                        return self.async_abort(reason="panel_changed")
+                    return await self.async_step_panel(device_id=ids[0])
         if user_input is not None:
+            if user_input.get("panel"):
+                return await self.async_step_panel()
             if user_input.get("repair"):
                 return await self.async_step_repair()
             return self.async_create_entry(
-                title="", data={k: v for k, v in user_input.items() if k != "repair"}
+                title="", data={
+                    **self._entry.options,
+                    **{key: user_input[key] for key in (
+                        CONF_READ_ONLY, CONF_RESCAN_NOW, CONF_AC_SCAN_ONCE, CONF_EARLY_ACK
+                    ) if key in user_input},
+                }
             )
 
         opts = self._entry.options
         schema = vol.Schema(
             {
+                vol.Optional("panel", default=False): bool,
                 vol.Optional(
                     CONF_READ_ONLY,
                     default=bool(opts.get(CONF_READ_ONLY, False)),
@@ -600,6 +622,10 @@ class ThinkHomeP9SOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_RESCAN_NOW,
                     default=False,
+                ): bool,
+                vol.Optional(
+                    CONF_EARLY_ACK,
+                    default=bool(opts.get(CONF_EARLY_ACK, False)),
                 ): bool,
                 vol.Optional(CONF_AC_SCAN_ONCE, default=False): bool,
                 vol.Optional("repair", default=False): bool,

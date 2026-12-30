@@ -1,4 +1,16 @@
 {
+  "entity": {
+    "button": {
+      "panel_key_settings": {
+        "name": "Panel key settings"
+      }
+    }
+  },
+  "exceptions": {
+    "panel_key_settings": {
+      "message": "Open ThinkHome Local → Configure → Panel keys, select the K8pro, then choose Set binding directly."
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -145,6 +157,8 @@
         "title": "ThinkHome Local Options",
         "description": "All discovered lighting (P8C), breakers (P9C), central AC (P9X-KT), floor heating (P9X-DN), and motorized curtains (P9X-CL) are controllable by default. Devices are dynamically fetched from the gateway on every connection.",
         "data": {
+          "panel": "Panel keys (open registration and calibration, ignoring other changes on this page)",
+          "early_ack_trial": "Try 06 on this gateway after four early heartbeat disconnects (experimental)",
           "read_only": "Global read-only observation mode (block all control writes)",
           "rescan_now": "Rescan the RS-485 bus now",
           "ac_scan_once": "Observe AC zones once (reconnect this gateway and extend discovery to 90 seconds, no pairing)",
@@ -166,16 +180,142 @@
           "host": "Gateway LAN IP",
           "port": "TCP port"
         }
+      },
+      "panel": {
+        "title": "Panel keys",
+        "description": "{detail}",
+        "data": {
+          "choice": "Choose an action"
+        }
+      },
+      "panel_keys": {
+        "title": "Panel keys",
+        "description": "{detail}\n\nCheck the actual model, firmware and physical number. Stop if the device is ambiguous.",
+        "data": {
+          "choice": "Choose an action"
+        }
+      },
+      "panel_gestures": {
+        "title": "Key gestures",
+        "description": "{detail}\n\nLegacy long means triple and release means long press. Unverified gestures cannot be edited.",
+        "data": {
+          "choice": "Choose an action"
+        }
+      },
+      "panel_action": {
+        "title": "Current action",
+        "description": "{detail}\n\nThere is no live readback. Check the installation and its records first.",
+        "data": {
+          "choice": "Choose an action"
+        }
+      },
+      "panel_calibrate": {
+        "title": "Registration and calibration",
+        "description": "{detail}\n\nLocal HA records only. Check wiring records. Do not test a load or use learning to locate keys. Verify missing models and addresses first.",
+        "data": {
+          "choice": "Choose an action"
+        }
+      },
+      "panel_position": {
+        "title": "Verify physical panel and position",
+        "description": "{detail}\n\nCheck this logical key on every page. Reserve the entire key for any climate, navigation, mode, combination or built-in long-press function. Never infer numbering from key count. Revoke before changing a layout. To add gestures at the same position and page, keep the layout, key number, evidence and ordinary use unchanged. Select only verified additions.",
+        "data": {
+          "choice": "Choose an action",
+          "layout": "Layout name and version",
+          "orientation": "Front orientation",
+          "page": "Page (including single-page panels)",
+          "position": "Physical position viewed from front",
+          "number": "Verified logical key number",
+          "basis": "Position evidence",
+          "kind": "Key function",
+          "reason": "Reason for reservation or uncertainty (blank for ordinary keys)",
+          "g1": "Verified single click",
+          "g2": "Verified double click",
+          "g3": "Verified triple click",
+          "g4": "Verified quadruple click",
+          "g240": "Verified long press",
+          "verified": "I checked the device, model, firmware, address, position and all pages. No ordinary key has a special use.",
+          "subpanel": "Verified installed subpanel number",
+          "local_key": "Verified local key on this subpanel"
+        }
+      },
+      "panel_target": {
+        "title": "Choose action",
+        "description": "{detail}",
+        "data": {
+          "choice": "Choose an action"
+        }
+      },
+      "panel_scene": {
+        "title": "Enter P9S scene number",
+        "description": "{detail}",
+        "data": {
+          "choice": "Action",
+          "scene_number": "Existing scene number (1–63)"
+        }
+      },
+      "panel_direct": {
+        "title": "Panel key settings",
+        "description": "{detail}",
+        "data": {
+          "number": "Key",
+          "gesture": "Gesture",
+          "choice": "Action"
+        }
+      },
+      "panel_review": {
+        "title": "Review changes",
+        "description": "{detail}",
+        "data": {
+          "choice": "Choose an action",
+          "logical": "This key has no built-in function on any page",
+          "overwrite": "Replace the original action",
+          "local": "Save the verified local key mapping",
+          "existing_scene": "This scene exists on the gateway",
+          "ordinary_light": "I checked the wiring. This output controls lights only.",
+          "original": "Current installation records or reliable readback independently confirm this exact gesture, binding and recovery parameters.",
+          "revoke": "Revoke local evidence and dependent originals. Leave devices and automations unchanged.",
+          "current": "The current action matches the record and can be restored",
+          "idle": "I verified this gesture is idle, approve this one replacement and understand recovery.",
+          "loss": "I understand the original is unreadable and cannot be recovered automatically.",
+          "recovery": "I independently verified the current binding and exact target for this gesture using the selected evidence.",
+          "retire": "Update only this gesture locally and retire its previous undo history. Send nothing to the device.",
+          "page_change": "I understand that adding this page invalidates original values, gateway confirmations and undo for all gestures on this key.",
+          "confirm": "Confirm this change"
+        }
+      },
+      "panel_result": {
+        "title": "Result",
+        "description": "{detail}",
+        "data": {
+          "choice": "Choose an action"
+        }
+      },
+      "panel_event": {
+        "title": "Existing HA event",
+        "description": "{detail}\n\nOnly new presses from this panel after opening are eligible. Check safety and existing automations before using a known gesture, then choose Read latest press. No learning or rebinding. Other reports can replace it.",
+        "data": {
+          "choice": "Choose an action"
+        }
       }
     },
     "error": {
       "cannot_connect": "Could not verify the gateway. Check the address and port, or whether the gateway is already in use.",
       "wrong_gateway": "The gateway ID does not match this entry. The original address was kept. Check the IP and retry.",
-      "changed": "The gateway changed. Reopen its options."
+      "changed": "The gateway changed. Reopen its options.",
+      "panel_scene_invalid": "Enter a whole number from 1 to 63.",
+      "panel_invalid": "Check the required fields and make sure your selections are valid for this key.",
+      "panel_isolated": "The previous key and gesture are isolated. Check the outcome. Do not resend.",
+      "panel_reserved": "The previously selected key is reserved on at least one page and cannot be edited.",
+      "panel_gesture_unverified": "The previous gesture is unverified. In gateway options, open Panel keys and select the previous panel and key. Check each page before using “Add verified gestures”.",
+      "panel_unavailable": "The previous selection cannot be edited now. Check the current records."
     },
     "abort": {
       "online": "Gateway is connecting or online. No address was changed.",
-      "expired": "Discovery or authorization expired. Please try again."
+      "expired": "Discovery or authorization expired. Please try again.",
+      "panel_offline": "Gateway unavailable. No connection was started.",
+      "panel_done": "Panel editor closed. Runtime options unchanged.",
+      "panel_changed": "Permissions, connection or records changed, or the form expired. Reopen to verify."
     }
   }
 }

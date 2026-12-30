@@ -1,4 +1,16 @@
 {
+  "entity": {
+    "button": {
+      "panel_key_settings": {
+        "name": "按键功能设置"
+      }
+    }
+  },
+  "exceptions": {
+    "panel_key_settings": {
+      "message": "请前往 ThinkHome Local → 配置 → 面板按键，选择对应的 K8pro，再选「直接设置绑定」。"
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -145,6 +157,8 @@
         "title": "ThinkHome Local 运行选项",
         "description": "所有动态发现的灯光（P8C）、断路器（P9C）、中央空调（P9X-KT）、地暖（P9X-DN）与电动窗帘（P9X-CL）默认均可直接控制；每次连上网关都会自动从总线实时同步全部设备，也可在此手动触发重扫。",
         "data": {
+          "panel": "面板按键（进入登记与校准，忽略本页其他选项）",
+          "early_ack_trial": "仅此网关连续四次心跳早断后试用 06 应答（实验）",
           "read_only": "全局只读观测模式（开启后禁止所有设备控制写入）",
           "rescan_now": "立即重新扫描整个总线",
           "ac_scan_once": "空调分区延长扫描（仅一次，重连此网关并扫描 90 秒，不对码）",
@@ -166,16 +180,142 @@
           "host": "网关局域网 IP",
           "port": "TCP 端口"
         }
+      },
+      "panel": {
+        "title": "面板按键",
+        "description": "{detail}",
+        "data": {
+          "choice": "选择操作"
+        }
+      },
+      "panel_keys": {
+        "title": "面板按键",
+        "description": "{detail}\n\n按实际型号、固件和物理号核对设备。无法区分时请停止。",
+        "data": {
+          "choice": "选择操作"
+        }
+      },
+      "panel_gestures": {
+        "title": "按键手势",
+        "description": "{detail}\n\n旧服务的 long 对应三击，release 对应长按。未核实的手势不可编辑。",
+        "data": {
+          "choice": "选择操作"
+        }
+      },
+      "panel_action": {
+        "title": "当前用途",
+        "description": "{detail}\n\n这里没有设备实时读回。请先核对现场和安装资料。",
+        "data": {
+          "choice": "选择操作"
+        }
+      },
+      "panel_calibrate": {
+        "title": "登记与校准",
+        "description": "{detail}\n\n仅保存 HA 本地记录。按安装资料核对灯路，不要试灯或学习定位。未列出的型号或地址请先核实。",
+        "data": {
+          "choice": "选择操作"
+        }
+      },
+      "panel_position": {
+        "title": "核实实际面板与键位",
+        "description": "{detail}\n\n请逐页核对同一逻辑键。任何页面有温控、导航、模式、组合或内置长按等用途，都须标为保留。不要按键数推断键号。修改布局请先撤销原登记。 同页同位置补手势时保持布局、键号、依据和普通用途不变，只勾选已核实的新增手势。",
+        "data": {
+          "choice": "选择操作",
+          "layout": "实物布局名称与版本",
+          "orientation": "正面朝向",
+          "page": "实际页面（单页也填写）",
+          "position": "正面实际位置",
+          "number": "已核实的逻辑键号",
+          "basis": "键位核实依据",
+          "kind": "按键用途",
+          "reason": "保留用途或不确定原因（普通键留空）",
+          "g1": "已核实单击",
+          "g2": "已核实双击",
+          "g3": "已核实三击",
+          "g4": "已核实四击",
+          "g240": "已核实长按",
+          "verified": "已按实物和资料核对设备、型号、固件、地址、位置与所有页面，已排除普通键的特殊用途",
+          "subpanel": "已核实的实装子面板号",
+          "local_key": "该子面板上的实际本地键号"
+        }
+      },
+      "panel_target": {
+        "title": "选择用途",
+        "description": "{detail}",
+        "data": {
+          "choice": "选择操作"
+        }
+      },
+      "panel_scene": {
+        "title": "输入 P9S 场景编号",
+        "description": "{detail}",
+        "data": {
+          "choice": "操作",
+          "scene_number": "已有场景编号（1–63）"
+        }
+      },
+      "panel_direct": {
+        "title": "按键功能设置",
+        "description": "{detail}",
+        "data": {
+          "number": "按键",
+          "gesture": "手势",
+          "choice": "功能"
+        }
+      },
+      "panel_review": {
+        "title": "确认按键功能",
+        "description": "{detail}",
+        "data": {
+          "choice": "选择操作",
+          "logical": "这是普通按键，各页均无内置功能",
+          "overwrite": "覆盖原功能",
+          "local": "核对无误，保存本地键位证据",
+          "existing_scene": "已在网关中设置这个场景",
+          "ordinary_light": "已核对接线，这一路只控制照明",
+          "original": "有独立的当前安装资料或可靠读回证明此手势的完整原用途及恢复参数",
+          "revoke": "撤销本地核实及相关原值，不改变设备或自动化",
+          "current": "当前功能与记录一致，可以恢复",
+          "idle": "我已核实此手势确实闲置，允许仅本次覆盖，已了解恢复办法",
+          "loss": "我了解无法读取原设置，旧功能无法自动恢复",
+          "recovery": "已按所选独立依据核实此手势的当前实际绑定及完整目标",
+          "retire": "仅更新此手势的本地记录，旧撤销链失效，不向设备发送",
+          "page_change": "我确认新增此页将使本键所有手势的原值核实、网关确认和恢复资格失效",
+          "confirm": "确认应用本次变更"
+        }
+      },
+      "panel_result": {
+        "title": "处理结果",
+        "description": "{detail}",
+        "data": {
+          "choice": "选择操作"
+        }
+      },
+      "panel_event": {
+        "title": "已有 HA 事件",
+        "description": "{detail}\n\n仅查看本次打开后该面板的新按下。先确认安全及已有联动，再用已知手势并选「查看最新上报」。不会学习或重绑。其他上报可能覆盖记录。",
+        "data": {
+          "choice": "选择操作"
+        }
       }
     },
     "error": {
       "cannot_connect": "无法验证网关。请确认地址及端口是否正确，或网关是否已在使用。",
       "wrong_gateway": "网关编号与原条目不符，已保留原地址。请核对 IP 后重试。",
-      "changed": "网关状态已变化，请重新打开配置。"
+      "changed": "网关状态已变化，请重新打开配置。",
+      "panel_scene_invalid": "请输入 1 到 63 之间的整数。",
+      "panel_invalid": "请检查必填项，确认所选内容适用于该键。",
+      "panel_isolated": "上次所选键号和手势已隔离。请先核对结果，禁止重发。",
+      "panel_reserved": "上次所选按键至少在一页标为保留，不能编辑。",
+      "panel_gesture_unverified": "上次所选手势尚未核实。请在网关配置的「面板按键」中找到对应面板和按键，逐页核实后使用「补充已核实手势」。",
+      "panel_unavailable": "上次所选绑定暂不可编辑，请核对现有记录。"
     },
     "abort": {
       "online": "网关正在连接或已在线，未更改地址。",
-      "expired": "查找或授权已过期，请重试。"
+      "expired": "查找或授权已过期，请重试。",
+      "panel_offline": "网关实例未加载，未启动连接。",
+      "panel_done": "已退出面板按键，运行选项未改变。",
+      "panel_changed": "权限、连接或记录变化，或表单已过期。请重新打开核对。"
     }
   }
 }

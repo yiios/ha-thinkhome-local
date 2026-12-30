@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import FAM_LEGACY_LOCK
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 
 
 class DynamicLockManager:
@@ -49,6 +49,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "lock", async_add_entities)
     manager = DynamicLockManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)

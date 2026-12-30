@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import DOMAIN, HW_TYPE_P4DC
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities, resolve_device, terminal_row, terminal_unique_id
 
 _MIGRATED = "p4dc_slider_migrated"
 
@@ -20,11 +20,9 @@ def _migrate_channel_entity(
     hass: HomeAssistant, entry_id: str, tid: str, domain: str, suffix: str,
 ) -> None:
     """Enable the old slider before registration, retire its light after registration."""
-    registry = er.async_get(hass)
-    uid = f"{DOMAIN}_{tid.lower()}_{suffix}"
-    entity_id = registry.async_get_entity_id(domain, DOMAIN, uid)
-    row = registry.async_get(entity_id) if entity_id else None
-    if row is None or row.config_entry_id != entry_id:
+    uid = terminal_unique_id(hass, entry_id, domain, tid, suffix)
+    row = terminal_row(hass, domain, uid)
+    if row is None:
         return
     if domain == "number":
         if row.disabled_by not in (er.RegistryEntryDisabler.USER, er.RegistryEntryDisabler.INTEGRATION):
@@ -36,13 +34,16 @@ def _migrate_channel_entity(
         disabled_by = er.RegistryEntryDisabler.INTEGRATION
     else:
         return
-    registry.async_update_entity(row.entity_id, disabled_by=disabled_by)
+    key, _ = resolve_device(hass, entry_id, tid, row=row)
+    if key is not None:
+        er.async_get(hass).async_update_entity(row.entity_id, disabled_by=disabled_by)
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "number", async_add_entities)
     created: set[str] = set()
 
     def add_sliders() -> None:
@@ -51,9 +52,9 @@ async def async_setup_entry(
                 continue
             created.add(tid)
             sliders = [P4DCBrightness(runtime, tid, ch) for ch in range(1, 5)]
-            for ch in range(1, 5):
+            for slider in sliders:
                 # Disabled numbers never reach async_added_to_hass.
-                _migrate_channel_entity(hass, entry.entry_id, tid, "number", f"brightness_pct_{ch}")
+                _migrate_channel_entity(hass, entry.entry_id, tid, "number", slider._unique_suffix)
             async_add_entities(sliders)
 
     entry.async_on_unload(runtime.client.add_listener(add_sliders))

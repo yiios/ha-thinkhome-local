@@ -15,7 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import HW_TYPE_P9X_YY, MUSIC_SOURCE_MAP, PX_AV_SOURCES
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 from .protocol import (
     MUS_OP_MUTE,
     MUS_OP_POWER,
@@ -67,6 +67,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "media_player", async_add_entities)
     manager = DynamicMusicManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)

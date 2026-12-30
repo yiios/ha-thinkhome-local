@@ -37,7 +37,7 @@ from .const import (
     PANEL_OP_IND_COLOR,
     DiscoveredTerminal,
 )
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 from .protocol import DIM_GROUP_MAX_KELVIN, DIM_GROUP_MIN_KELVIN, DimmerState, RGBWState, panel_rgb_8to7
 
 
@@ -177,6 +177,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "light", async_add_entities)
     manager = DynamicLightManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)

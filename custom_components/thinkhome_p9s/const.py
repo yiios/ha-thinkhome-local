@@ -21,6 +21,7 @@ CONF_COORD_ID = "coord_id"
 CONF_SUBNET = "subnet"
 
 # ConfigEntry options keys
+CONF_EARLY_ACK = "early_ack_trial"
 CONF_READ_ONLY = "read_only"
 CONF_RESCAN_NOW = "rescan_now"
 CONF_AC_SCAN_ONCE = "ac_scan_once"
@@ -142,7 +143,7 @@ PANEL_TARGET_CURTAIN = 0x20       # Motorized curtain (P9X-CL: arg1=route, arg2=
 PANEL_TARGET_HA_EVENT = 0x30      # Virtual HA button trigger (pushes CMD 0x90 sub=0x81 fam=0x61 on press)
 PANEL_TARGET_DIMMER = 0x40        # Dimmer brightness channel
 PANEL_TARGET_CCT = 0x50           # Color temp channel
-PANEL_TARGET_LOCAL_SCENE = 0x60   # P9S local hardware scene (arg1=scene_id 1..64)
+PANEL_TARGET_LOCAL_SCENE = 0x60   # P9S local hardware scene (editor permits 1..63)
 
 PANEL_TARGET_TYPE_MAP: dict[int, str] = {
     PANEL_TARGET_SWITCH: "switch",
@@ -195,6 +196,7 @@ NAME_TO_PANEL_CURTAIN_ACTION: dict[str, int] = {
 
 PANEL_GESTURE_SINGLE = 0x01
 PANEL_GESTURE_DOUBLE = 0x02
+# Legacy constants and service aliases retain their original wire values.
 PANEL_GESTURE_LONG = 0x03
 PANEL_GESTURE_QUAD = 0x04
 PANEL_GESTURE_RELEASE = 0xF0
@@ -205,6 +207,13 @@ PANEL_GESTURE_MAP: dict[int, str] = {
     PANEL_GESTURE_LONG: "long",
     PANEL_GESTURE_QUAD: "quad",
     PANEL_GESTURE_RELEASE: "release",
+}
+PANEL_GESTURE_SEMANTIC: dict[int, str] = {
+    0x01: "single",
+    0x02: "double",
+    0x03: "triple",
+    0x04: "quad",
+    0xF0: "long",
 }
 NAME_TO_PANEL_GESTURE: dict[str, int] = {
     "single": PANEL_GESTURE_SINGLE,
@@ -226,7 +235,7 @@ EVENT_WORK_REMINDER = "thinkhome_p9s_work_reminder"
 EVENT_SECURITY = "thinkhome_p9s_security"
 EVENT_PANEL_BUTTON_PRESS = "thinkhome_p9s_button_press"
 STORAGE_KEY_BINDINGS = "thinkhome_p9s_panel_bindings"
-STORAGE_VERSION_BINDINGS = 1
+STORAGE_VERSION_BINDINGS = 2
 
 PANEL_ITEM_POWER = 0x01      # 显示用电量 (RS-485 reg 0x11，待实机核对)
 PANEL_ITEM_TEMP = 0x03       # 显示温度 (RS-485 reg 0x12)

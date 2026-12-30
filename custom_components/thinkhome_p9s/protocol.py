@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from ipaddress import IPv4Address
 from typing import Any
 
+from . import panel_keys
 from .px_catalog import PX_CATALOG
 from .const import (
     BREAKER_HW_TYPES,
@@ -46,6 +47,7 @@ from .const import (
     HW_TYPE_DIMMER_4CH,
     HW_TYPE_DIMMER_8CH,
     HW_TYPE_P8C,
+    HW_TYPE_PANEL_16,
     HW_TYPE_P9C,
     HW_TYPE_P9C_3P,
     HW_TYPE_P9S,
@@ -54,13 +56,14 @@ from .const import (
     HW_TYPE_SWITCH_3CH,
     PANEL_BIND_OP_BIND,
     PANEL_BIND_OP_CANCEL_LEARN,
-    PANEL_BIND_OP_PRESS5,
+    PANEL_BIND_OP_PRESS5 as PANEL_BIND_OP_PRESS5,  # noqa: PLC0414 - legacy import
     PANEL_BIND_OP_UNBIND,
     PANEL_BIND_SUB_KEY,
     PANEL_BIND_SUB_LED,
     PANEL_CLIMATE_TYPE_MAP,
     PANEL_GESTURE_MAP,
-    PANEL_GESTURE_RELEASE,
+    PANEL_GESTURE_RELEASE as PANEL_GESTURE_RELEASE,  # noqa: PLC0414 - legacy import
+    PANEL_GESTURE_SEMANTIC,
     PANEL_GESTURE_SINGLE,
     PANEL_ITEM_POWER,
     PANEL_ITEM_TEMP,
@@ -569,11 +572,50 @@ def terminal_to_global_ch(hw_type: int | None, physical_num: int | None, channel
     return None
 
 
+def resolve_target(
+    terminals: dict[str, DiscoveredTerminal], target: dict[str, Any],
+) -> tuple[str, int, int]:
+    """Resolve either representation, rejecting ambiguous or inconsistent routes."""
+    kind = target.get("target_type", PANEL_TARGET_SWITCH)
+    if type(kind) is not int or kind != PANEL_TARGET_SWITCH:
+        raise ValueError("expected a switch target")
+    raw_tid = target.get("target_tid", "")
+    channel = target.get("target_channel")
+    global_ch = target.get("global_ch")
+    if not isinstance(raw_tid, str) or (global_ch is not None and type(global_ch) is not int):
+        raise ValueError("invalid switch target")
+    if raw_tid:
+        tid = normalize_tid(raw_tid)
+        term = terminals.get(tid)
+        if (term is None or type(channel) is not int or type(term.physical_num) is not int
+                or type(term.hw_type) is not int):
+            raise ValueError("missing switch terminal or channel")
+        resolved = terminal_to_global_ch(term.hw_type, term.physical_num, channel)
+        if resolved is None or (global_ch is not None and global_ch != resolved):
+            raise ValueError("inconsistent switch target")
+        global_ch = resolved
+    elif channel is not None:
+        raise ValueError("local channel requires a terminal")
+    if global_ch is None or not 1 <= global_ch <= 254:
+        raise ValueError("invalid global channel")
+
+    # Check every mapped output (including non-light devices) before applying
+    # the caller's separate eligibility/ownership checks.
+    matches = [
+        (tid, ch) for tid, term in terminals.items()
+        if type(term.physical_num) is int and type(term.hw_type) is int
+        for ch in range(1, 9)
+        if terminal_to_global_ch(term.hw_type, term.physical_num, ch) == global_ch
+    ]
+    if len(matches) != 1 or terminals[matches[0][0]].tid != matches[0][0]:
+        raise ValueError("unresolved or ambiguous global channel")
+    return (*matches[0], global_ch)
+
+
 def _validate_panel_gesture(gesture: int) -> int:
-    g = int(gesture)
-    if g not in (1, 2, 3, 4, PANEL_GESTURE_RELEASE):
-        raise ValueError(f"panel gesture must be 1..4 or 0xF0, got {gesture}")
-    return g
+    if type(gesture) is not int or gesture not in PANEL_GESTURE_SEMANTIC:
+        raise ValueError("panel gesture must be 1..4 or 0xF0")
+    return gesture
 
 
 def build_cmd10_panel_key_cmd(
@@ -592,21 +634,10 @@ def build_cmd10_panel_key_cmd(
       DATA = 00 + tid[8] + 00 00 00 00 + 0F 61 00 00 + op + target_type + arg1 + arg2 + key_num + gesture
     """
     tid = _parse_tid(target_tid_hex)
-    data = (
-        b"\x00"
-        + tid
-        + b"\x00\x00\x00\x00\x0f\x61\x00\x00"
-        + bytes(
-            (
-                op & 0xFF,
-                target_type & 0xFF,
-                arg1 & 0xFF,
-                arg2 & 0xFF,
-                key_num & 0xFF,
-                gesture & 0xFF,
-            )
-        )
-    )
+    fields = (op, target_type, arg1, arg2, key_num, gesture)
+    if any(type(v) is not int or not 0 <= v <= 255 for v in fields):
+        raise ValueError("panel command fields must be unsigned bytes")
+    data = b"\x00" + tid + b"\x00\x00\x00\x00\x0f\x61\x00\x00" + bytes(fields)
     return build_5a(seq, 0x10, data)
 
 
@@ -620,7 +651,7 @@ def build_cmd10_panel_key_bind(
     gesture: int = PANEL_GESTURE_SINGLE,
 ) -> bytes:
     """Direct bind K8pro physical key (1..10) + gesture (1..4/0xF0) -> P9S flash 0x50000."""
-    if not (1 <= int(key_num) <= 10):
+    if type(key_num) is not int or not 1 <= key_num <= 10:
         raise ValueError(f"K8pro key_num must be 1..10, got {key_num}")
     if target_type not in PANEL_TARGET_TYPE_MAP:
         raise ValueError(f"unsupported panel target_type: 0x{int(target_type):02X}")
@@ -647,7 +678,7 @@ def build_cmd10_panel_key_unbind(
 
     Note: target_type=0x30 guarantees FUN_08009cb8 reaches LAB_0800a0c4 -> L8274 (iVar19=0) -> flash write.
     """
-    if not (1 <= int(key_num) <= 10):
+    if type(key_num) is not int or not 1 <= key_num <= 10:
         raise ValueError(f"K8pro key_num must be 1..10, got {key_num}")
     g = _validate_panel_gesture(gesture)
     return build_cmd10_panel_key_cmd(
@@ -716,7 +747,7 @@ def build_cmd10_panel_key_led(
     Firmware-verified (frame_5a_parser L20196 + high_level_action_dispatch L27594-27615):
       DATA = 00 + k8_tid[8] + 00 00 00 00 + 0F 61 00 03 + key_num + 01 + 00*6 + (01|00)
     """
-    if not (1 <= int(key_num) <= 10):
+    if type(key_num) is not int or not 1 <= key_num <= 10:
         raise ValueError(f"K8pro key_num must be 1..10, got {key_num}")
     tid = _parse_tid(k8_tid_hex)
     data = (
@@ -1815,6 +1846,7 @@ class KSwitchBinding:
     target_route: int
     direct_connection: bool = False
     updated_at: str = ""
+    relay_suspended: bool = False
 
     def __post_init__(self) -> None:
         self.panel_tid = normalize_tid(self.panel_tid)
@@ -1837,6 +1869,7 @@ class KSwitchBinding:
             "target_route": self.target_route,
             "direct_connection": self.direct_connection,
             "updated_at": self.updated_at,
+            **({"relay_suspended": self.relay_suspended} if self.relay_suspended is not False else {}),
         }
 
     @classmethod
@@ -1849,6 +1882,7 @@ class KSwitchBinding:
             target_route=int(raw["target_route"]),
             direct_connection=bool(raw.get("direct_connection", False)),
             updated_at=str(raw.get("updated_at", "")),
+            relay_suspended=raw.get("relay_suspended", False),
         )
 
 
@@ -1917,6 +1951,7 @@ class PanelKeyBinding:
             "key_num": self.key_num,
             "gesture": self.gesture,
             "gesture_name": PANEL_GESTURE_MAP.get(self.gesture, f"0x{self.gesture:02X}"),
+            "gesture_semantic": PANEL_GESTURE_SEMANTIC.get(self.gesture),
             "target_type": self.target_type,
             "target_type_name": PANEL_TARGET_TYPE_MAP.get(self.target_type, f"0x{self.target_type:02X}"),
             "target_arg1": self.target_arg1,
@@ -1992,6 +2027,7 @@ class P9SStateStore:
     panel_learning_active: bool = False
     panel_learning_target: dict[str, Any] | None = None
     last_panel_button_event: dict[str, Any] | None = None
+    _unconfirmed_hosts: set[str] = field(default_factory=set, init=False, repr=False)
     ac_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     # Keep passive controller reports separate from zone state and command ACKs.
     px_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -2047,16 +2083,12 @@ class P9SStateStore:
         return terminal_to_global_ch(term.hw_type, term.physical_num, channel)
 
     def resolve_target_from_global_ch(self, global_ch: int) -> tuple[str, int] | None:
-        """Reverse-resolve a P9S 1-byte global_ch back to (tid, local_channel) among discovered terminals."""
-        gch = int(global_ch)
-        for tid, term in self.discovered_terminals.items():
-            if term.hw_type is None or term.physical_num is None:
-                continue
-            max_ch = 8 if term.hw_type in (HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A, HW_TYPE_DIMMER_8CH) else 4
-            for ch in range(1, max_ch + 1):
-                if terminal_to_global_ch(term.hw_type, term.physical_num, ch) == gch:
-                    return (tid, ch)
-        return None
+        """Preserve the optional return type while requiring a unique inverse."""
+        try:
+            tid, channel, _ = resolve_target(self.discovered_terminals, {"global_ch": global_ch})
+        except ValueError:
+            return None
+        return tid, channel
 
     def export_panel_bindings(self) -> dict[str, Any]:
         """Serialize persisted K8pro key & climate bindings for HA storage."""
@@ -2141,6 +2173,77 @@ class P9SStateStore:
             "panel_clock_status": "no_readback",
         }
 
+    @property
+    def host_identification_pending(self) -> bool:
+        return self.host_tid in self._unconfirmed_hosts
+
+    def _panel_report(
+        self, tid: str, sub_cmd: int, body: bytes, now_iso: str,
+    ) -> list[dict[str, Any]]:
+        """Decode 0x61 before generic state handling and raw frame sampling."""
+        retain = int.from_bytes(body[:2], "big")
+        term = self.discovered_terminals.get(tid)
+        hw = term.hw_type if term else None
+        identity: dict[str, Any] = {
+            "tid": tid, "hw_type": hw, "retain": retain, "subpanel": 0, "panel_id": "", "panel_num": 0,
+        }
+        if sub_cmd == 0x1F and retain == PANEL_BIND_SUB_LED:
+            if (len(body) != 11 or not 1 <= body[2] <= 10 or body[3:10] != b"\x01" + bytes(6)
+                    or body[10] not in (0, 1)):
+                return []
+            key, on = body[2], bool(body[10])
+            self.panel_key_leds[(tid, key)] = on
+            return [{
+                "type": "panel_key_led", "tid": tid, "route": key, "key_num": key,
+                "op": PANEL_BIND_SUB_LED, "on": on, "val": int(on),
+            }]
+
+        if sub_cmd == 0x81:
+            # A cached wired type may belong to the previous connection.
+            if tid in self._unconfirmed_hosts:
+                return []
+            # Accept both the firmware replay and the legacy padded fixture.
+            if (retain != PANEL_BIND_SUB_KEY or len(body) not in (7, 8)
+                    or body[3:6] != bytes(3) or body[7:] not in (b"", b"\x00")):
+                return []
+            key, gesture = body[2], body[6]
+            report: dict[str, Any] = {"type": "panel_button_press", "timestamp": now_iso}
+        elif sub_cmd == 0x1F:
+            if retain in (1, 2):
+                if len(body) != 13 or not any(body[8:12]) or not body[12]:
+                    return []
+                identity.update(panel_id=body[8:12].hex().upper(), panel_num=body[12])
+            elif retain != PANEL_BIND_SUB_KEY or len(body) != 8:
+                return []
+            op, kind, arg1, arg2, key, gesture = body[2:8]
+            report = {
+                "type": "panel_key_bind", "op": op, "route": key,
+                "target_type": kind, "target_arg1": arg1, "target_arg2": arg2,
+            }
+            if op == PANEL_BIND_OP_CANCEL_LEARN:
+                if retain or key or gesture:
+                    return []
+                report["type"] = "panel_key_learn"
+                return [dict(**report, **identity, key_num=0, gesture=0)]
+            if op not in (PANEL_BIND_OP_BIND, PANEL_BIND_OP_UNBIND):
+                return []
+        else:
+            return []
+
+        if gesture not in PANEL_GESTURE_SEMANTIC or not key:
+            return []
+        if not retain:
+            if not panel_keys.valid_wired_key(hw, key):
+                return []
+            if hw == HW_TYPE_PANEL_16:
+                identity["subpanel"], identity["local_key"] = panel_keys.subpanel_key(key)
+        report.update(identity, key_num=key, gesture=gesture)
+        if sub_cmd == 0x81:
+            report.update(gesture_name=PANEL_GESTURE_MAP[gesture],
+                          gesture_semantic=PANEL_GESTURE_SEMANTIC[gesture])
+            self.last_panel_button_event = report.copy()
+        return [report]
+
     def apply_frame(self, frame: Frame5A) -> list[dict[str, Any]]:
         """Update store from a Frame5A and return structured change events."""
         self.rx_frame_count += 1
@@ -2213,8 +2316,20 @@ class P9SStateStore:
                     self.upgrading = True
                 elif status in (0x53, 0x46) or status >= 0xF0:
                     self.upgrading = False
-            elif subtype == 5 and len(payload) >= 5:
-                hw_type = (payload[0] << 8) | payload[1]
+            elif subtype == 5 and len(d) >= 13:
+                hw_type = (d[11] << 8) | d[12]
+                # A malformed model change must not turn a cached host into a wired panel.
+                previous = self.discovered_terminals.get(tid)
+                if (
+                    hw_type == HW_TYPE_P9S
+                    or tid in self._unconfirmed_hosts
+                    or (previous is not None and previous.hw_type == HW_TYPE_P9S)
+                ) and (plen < 5 or len(d) != 11 + plen):
+                    self._unconfirmed_hosts.add(tid)
+                    return events
+                if len(payload) < 5:
+                    return events
+                self._unconfirmed_hosts.discard(tid)
                 version = f"{payload[2]}.{payload[3]}.{payload[4]}"
                 phy = payload[5] if len(payload) >= 6 else 0
                 info = {
@@ -2242,6 +2357,8 @@ class P9SStateStore:
         family = d[12]
         body = d[13:]
         now_iso = datetime.now().isoformat(timespec="seconds")
+        if family == FAM_PANEL_BIND:
+            return self._panel_report(tid, sub_cmd, body, now_iso)
         route_key = (
             body[2]
             if len(body) >= 3 and body[:2] == b"\x00\x00"
@@ -2281,121 +2398,6 @@ class P9SStateStore:
 
         term = self._ensure_discovered(tid)
         term.families_seen.add(family)
-
-        # 0. K8pro / wall-panel button binding ACK & LED ACK: sub_cmd=0x1F, family=0x61
-        # Must run BEFORE the body[:2] == 00 00 guard because body[1] carries sub (0=key, 1/2=RF, 3=LED)!
-        if sub_cmd == 0x1F and family == FAM_PANEL_BIND and len(body) >= 3 and body[0] == 0x00:
-            sub = body[1]
-            if sub == PANEL_BIND_SUB_KEY and len(body) >= 8:
-                op = body[2]
-                target_type = body[3]
-                arg1 = body[4]
-                arg2 = body[5]
-                key_num = body[6]
-                gesture = body[7]
-                now_iso = datetime.now().isoformat(timespec="seconds")
-                if op == PANEL_BIND_OP_BIND and 1 <= key_num <= 10:
-                    prev_learn = self.panel_learning_target if self.panel_learning_active else None
-                    self.panel_learning_active = False
-                    self.panel_learning_target = None
-                    existing = self.panel_key_bindings.get((tid, key_num, gesture))
-                    target_tid = ""
-                    target_ch = 0
-                    label = existing.label if existing else ""
-                    if prev_learn:
-                        target_tid = str(prev_learn.get("target_tid", "")).upper()
-                        target_ch = int(prev_learn.get("target_channel", 0))
-                        label = str(prev_learn.get("label", label))
-                    elif existing and existing.target_type == target_type and existing.target_arg1 == arg1:
-                        target_tid = existing.target_tid
-                        target_ch = existing.target_channel
-                    if target_type == PANEL_TARGET_SWITCH and not target_tid:
-                        resolved = self.resolve_target_from_global_ch(arg1)
-                        if resolved is not None:
-                            target_tid, target_ch = resolved
-                    self.panel_key_bindings[(tid, key_num, gesture)] = PanelKeyBinding(
-                        panel_tid=tid,
-                        key_num=key_num,
-                        gesture=gesture,
-                        target_type=target_type,
-                        target_arg1=arg1,
-                        target_arg2=arg2,
-                        target_tid=target_tid,
-                        target_channel=target_ch,
-                        label=label,
-                        updated_at=now_iso,
-                    )
-                    events.append(
-                        {
-                            "type": "panel_key_bind",
-                            "tid": tid,
-                            "route": key_num,
-                            "op": op,
-                            "key_num": key_num,
-                            "gesture": gesture,
-                            "target_type": target_type,
-                            "target_arg1": arg1,
-                            "target_arg2": arg2,
-                            "val": (target_type << 16) | (arg1 << 8) | gesture,
-                            "learned": prev_learn is not None,
-                        }
-                    )
-                elif op == PANEL_BIND_OP_UNBIND and 1 <= key_num <= 10:
-                    self.panel_key_bindings.pop((tid, key_num, gesture), None)
-                    events.append(
-                        {
-                            "type": "panel_key_bind",
-                            "tid": tid,
-                            "route": key_num,
-                            "op": op,
-                            "key_num": key_num,
-                            "gesture": gesture,
-                            "val": gesture,
-                        }
-                    )
-                elif op == PANEL_BIND_OP_CANCEL_LEARN:
-                    self.panel_learning_active = False
-                    self.panel_learning_target = None
-                    events.append(
-                        {
-                            "type": "panel_key_learn",
-                            "tid": tid,
-                            "route": 0,
-                            "op": op,
-                            "active": False,
-                            "val": 0,
-                        }
-                    )
-                elif op == PANEL_BIND_OP_PRESS5 and 1 <= key_num <= 10:
-                    ev_info = {
-                        "tid": tid,
-                        "key_num": key_num,
-                        "gesture": gesture,
-                        "gesture_name": PANEL_GESTURE_MAP.get(gesture, f"0x{gesture:02X}"),
-                        "timestamp": now_iso,
-                    }
-                    self.last_panel_button_event = ev_info
-                    events.append({"type": "panel_button_press", **ev_info})
-                return events
-            if sub == PANEL_BIND_SUB_LED and len(body) >= 11:
-                key_num = body[2]
-                on = body[10] != 0
-                if 1 <= key_num <= 10:
-                    self.panel_key_leds[(tid, key_num)] = on
-                    events.append(
-                        {
-                            "type": "panel_key_led",
-                            "tid": tid,
-                            "route": key_num,
-                            "op": PANEL_BIND_SUB_LED,
-                            "key_num": key_num,
-                            "on": on,
-                            "val": 1 if on else 0,
-                        }
-                    )
-                return events
-            # Ignore other sub=1/2/global-cfg 0x1F 0x61 echoes without polluting raw_devices
-            return events
 
         if len(body) < 3:
             return events
@@ -3216,22 +3218,6 @@ class P9SStateStore:
                     events.append({"type": "security_event", "tid": tid, "route": route,
                                    "event": event, "family": family})
             events.append({"type": "security", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
-            return events
-
-        # 11b. Virtual HA button press from K8pro / panel bound to 0x30: sub_cmd=0x81, family=0x61
-        if sub_cmd in _STATE_SUBCMDS and family == FAM_PANEL_BIND and len(attr) >= 4:
-            key_num = route
-            gesture = attr[3]
-            now_iso = datetime.now().isoformat(timespec="seconds")
-            ev_info = {
-                "tid": tid,
-                "key_num": key_num,
-                "gesture": gesture,
-                "gesture_name": PANEL_GESTURE_MAP.get(gesture, f"0x{gesture:02X}"),
-                "timestamp": now_iso,
-            }
-            self.last_panel_button_event = ev_info
-            events.append({"type": "panel_button_press", **ev_info})
             return events
 
         # 11c. K8pro panel display, climate-binding & lighting echo: sub_cmd=0x1F, family=0x62
