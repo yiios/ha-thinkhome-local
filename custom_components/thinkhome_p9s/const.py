@@ -22,7 +22,6 @@ CONF_COORD_ID = "coord_id"
 CONF_SUBNET = "subnet"
 
 # ConfigEntry options keys
-CONF_EARLY_ACK = "early_ack_trial"
 CONF_READ_ONLY = "read_only"
 CONF_RESCAN_NOW = "rescan_now"
 CONF_AC_SCAN_ONCE = "ac_scan_once"

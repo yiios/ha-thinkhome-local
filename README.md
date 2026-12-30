@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-1.2.1-blue.svg" alt="Version 1.2.1" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-1.2.2-blue.svg" alt="Version 1.2.2" /></a>
   <a href="https://github.com/yiios/ha-thinkhome-local/stargazers"><img src="https://img.shields.io/github/stars/yiios/ha-thinkhome-local?style=flat&amp;logo=github" alt="GitHub Star 数" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
@@ -30,7 +30,7 @@
 
 **安装要求：** 已接好总线设备的 ThinkHome P9S 网关，Home Assistant（HA）2024.1.0 或更高版本。建议 HA 和网关在同一网段。
 
-**1.2.1 正式版** 默认自动识别网关连接后反复掉线的情况，记住验证有效的心跳应答。保留 K8pro 按键设置和 P4DC 调光。升级前请看[升级提醒](#升级提醒)和[更新日志](CHANGELOG.md)。
+**1.2.2 正式版** 每台网关自动识别心跳兼容需求，记住已验证的应答方式。保留 K8pro 按键设置和 P4DC 调光。升级前请看[升级提醒](#升级提醒)和[更新日志](CHANGELOG.md)。
 
 [面板按键操作与升级回退](docs/panel_keys.md) · [自动化模板](docs/panel_automation.md) · [English guide and rollback](docs/panel_keys.en.md)
 
@@ -47,7 +47,7 @@ https://github.com/yiios/ha-thinkhome-local
 <details>
 <summary>没有 HACS？手动安装</summary>
 
-从 [Releases](https://github.com/yiios/ha-thinkhome-local/releases) 下载 `thinkhome_p9s-1.2.1.zip` 并解压。可用同名 `.zip.sha256` 文件核对下载。把 `thinkhome_p9s` 文件夹放进 HA 配置目录下的 `custom_components/`。如果没有这个目录，先创建它。
+从 [Releases](https://github.com/yiios/ha-thinkhome-local/releases) 下载 `thinkhome_p9s-1.2.2.zip` 并解压。可用同名 `.zip.sha256` 文件核对下载。把 `thinkhome_p9s` 文件夹放进 HA 配置目录下的 `custom_components/`。如果没有这个目录，先创建它。
 
 检查文件路径：`custom_components/thinkhome_p9s/manifest.json`。不要多套一层仓库目录，也不要改文件夹名。
 
@@ -100,7 +100,7 @@ https://github.com/yiios/ha-thinkhome-local
 
 **P4DC 用户请检查自动化。** 首次识别后会启用每路亮度滑块，并停用对应的旧灯实体。引用旧实体的自动化、场景和仪表盘需要[手动调整或重新启用灯实体](#灯光与调光组)。
 
-**多网关用户无需重新添加网关。** 每台网关独立登录、应答和重连。未配置过早断兼容的条目默认自动适配。旧版已经保存的开关值会保留，包括关闭值。如果升级后仍周期性掉线，请按[心跳排查步骤](#网关每次连上后只收到一两次心跳就断线怎么办)检查对应条目。
+**多网关用户无需重新添加网关。** 每台网关独立登录、应答和重连。升级后所有网关自动适配心跳，包括旧版中关闭过此选项的网关。如果升级后仍周期性掉线，请按[心跳排查步骤](#网关每次连上后只收到一两次心跳就断线怎么办)检查对应条目。
 
 **同号终端要分开核对。** 按网关检查原设备、实体和自动化目标。旧库曾混用设备时不能保证自动恢复归属。旧三字段规则可能匹配另一网关的同号按下，先停用并迁移到[五字段筛选](docs/panel_automation.md)。
 
@@ -447,17 +447,17 @@ P9S 本地场景是一组保存在网关中的动作。1–63 是可用编号范
 
 ### 网关每次连上后只收到一两次心跳就断线，怎么办
 
-在 **设置 → 设备与服务 → ThinkHome Local** 找到掉线的网关，打开该条目的 **配置**，确认已勾选 **自动适配此网关连接后反复掉线的问题（推荐）**。保存时不必勾选重新扫描，也不用手动重启网关。原来已保存为关闭的条目需要手动开启一次。
+升级到 1.2.2 后重启 Home Assistant 即可。无需打开开关、重新扫描或重启网关。
 
-插件先使用普通应答。连续两次符合单次心跳后连接重置、两次心跳后读取超时等特征时，在下一次自然重连试用兼容应答。无需为此操作设备。试用连接就绪至少两分钟、成功写出至少六次兼容应答且首末心跳间隔至少 90 秒后，插件会按网关编号保存偏好。重启 HA、重载条目或更换网关 IP 后可以沿用。检测到已知固件版本变化时会清除原偏好。
+未保存有效偏好时，插件先使用普通应答。连续两次符合单次心跳后连接重置、两次心跳后读取超时等特征时，在下一次自然重连试用兼容应答。无需为此操作设备。试用连接就绪至少两分钟、成功写出至少六次兼容应答且首末心跳间隔至少 90 秒后，插件会按网关编号保存偏好。重启 HA、重载条目或更换网关 IP 后可以沿用。检测到已知固件版本变化时会清除原偏好。
 
-若试用失败或沿用的应答再次出现早断、读取超时或写入失败，只有该网关回退并冷却 30 分钟。关闭上述选项会清除由早断适配保存的偏好，在下次连接恢复普通应答。原有的三次心跳后超时适配仍独立工作。
+若试用失败或沿用的应答再次出现早断、读取超时或写入失败，只有该网关回退并冷却 30 分钟。原有的三次心跳后超时适配仍独立工作。
 
 下载该网关的诊断信息，查看 `gateway.heartbeat_sessions`。请同时确认设备状态仍在正常更新。
 
 | 字段 | 如何判断 |
 |---|---|
-| `early_ack_enabled`、`early_disconnects` | 早断适配是否开启、连续命中次数，切换时归零 |
+| `early_ack_active`、`early_disconnects` | 当前模式是否由早断触发、连续命中次数，切换时次数归零 |
 | `mode`、`current.cmd06_writes` | `cmd06_trial` 表示试用，`cmd06` 表示已验证或已沿用。计数增长表示 HA 已写出应答 |
 | `cmd06_restored` | 是否沿用保存的 06 应答 |
 | `cooldown_s`、`recent` | 剩余冷却秒数、最近连接的断开原因和心跳次数 |

@@ -16,7 +16,6 @@ from . import commit_endpoint, gateway_discovery, gateway_entry_title, new_searc
 from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_COORD_ID,
-    CONF_EARLY_ACK,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
     DEFAULT_PORT,
@@ -606,7 +605,7 @@ class ThinkHomeP9SOptionsFlow(panel_flow.PanelFlow, config_entries.OptionsFlow):
                 title="", data={
                     **self._entry.options,
                     **{key: user_input[key] for key in (
-                        CONF_READ_ONLY, CONF_RESCAN_NOW, CONF_AC_SCAN_ONCE, CONF_EARLY_ACK
+                        CONF_READ_ONLY, CONF_RESCAN_NOW, CONF_AC_SCAN_ONCE
                     ) if key in user_input},
                 }
             )
@@ -622,10 +621,6 @@ class ThinkHomeP9SOptionsFlow(panel_flow.PanelFlow, config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_RESCAN_NOW,
                     default=False,
-                ): bool,
-                vol.Optional(
-                    CONF_EARLY_ACK,
-                    default=opts.get(CONF_EARLY_ACK, True) is True,
                 ): bool,
                 vol.Optional(CONF_AC_SCAN_ONCE, default=False): bool,
                 vol.Optional("repair", default=False): bool,

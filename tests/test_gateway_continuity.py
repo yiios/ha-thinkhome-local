@@ -14,7 +14,7 @@ class TestGatewayContinuity(unittest.IsolatedAsyncioTestCase):
         hass = SimpleNamespace(
             data={}, bus=SimpleNamespace(async_listen_once=lambda *args: lambda: None),
             config_entries=SimpleNamespace(
-                async_update_entry=lambda *args, **kwargs: None,
+                async_update_entry=lambda entry, **changes: vars(entry).update(changes),
                 async_forward_entry_setups=AsyncMock(),
                 async_unload_platforms=AsyncMock(return_value=True),
             ),
@@ -56,8 +56,8 @@ class TestGatewayContinuity(unittest.IsolatedAsyncioTestCase):
             await wait_for(lambda: all(c.state.ready for c in current))
             self.assertEqual([g.login_count for g in gateways], expected)
             self.assertEqual([c.state.coord_id for c in current], ids)
-            self.assertEqual([c.heartbeat_diagnostics()["early_ack_enabled"] for c in current],
-                             [False, True, False, False, True])
+            for entry in entries:
+                self.assertEqual(entry.options, {"read_only": True})
             before = [g.hb_acks_received for g in gateways]
             for i, gateway in enumerate(gateways):
                 writer = gateway._writers[-1]
@@ -103,7 +103,7 @@ class TestHeartbeatPreference(unittest.IsolatedAsyncioTestCase):
         self.hass = SimpleNamespace(
             data={}, bus=SimpleNamespace(async_listen_once=lambda *args: lambda: None),
             config_entries=SimpleNamespace(
-                async_update_entry=lambda entry, *, data: setattr(entry, "data", data),
+                async_update_entry=lambda entry, **changes: vars(entry).update(changes),
                 async_forward_entry_setups=AsyncMock(),
             ),
         )
@@ -173,13 +173,11 @@ class TestHeartbeatPreference(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.heartbeat_diagnostics()["mode"], "normal")
         peer._send_raw.assert_not_awaited()
 
-    async def test_explicit_opt_out_and_other_gateway_cannot_inherit(self):
+    async def test_legacy_off_is_removed_and_preference_stays_gateway_local(self):
         entry = self.entries[0]
         entry.options["early_ack_trial"] = False
         client = await self.load()
-        self.early(client)
-        self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
-        entry.options["early_ack_trial"] = True
+        self.assertEqual(entry.options, {})
         await self.learn(client)
         entry.data["coord_id"] = "F" * 16
         self.assertEqual((await self.load()).heartbeat_diagnostics()["mode"], "normal")
@@ -188,8 +186,9 @@ class TestHeartbeatPreference(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.heartbeat_diagnostics()["mode"], "cmd06")
         entry.options["early_ack_trial"] = False
         await pkg._async_update_listener(self.hass, entry)
-        self.assertNotIn("cmd06_preference", entry.data)
-        self.assertEqual((await self.load()).heartbeat_diagnostics()["mode"], "normal")
+        self.assertIn("cmd06_preference", entry.data)
+        self.assertEqual((await self.load()).heartbeat_diagnostics()["mode"], "cmd06")
+        self.assertEqual(entry.options, {})
 
     async def test_changed_firmware_before_first_ack_and_after_reply(self):
         await self.learn(await self.load())

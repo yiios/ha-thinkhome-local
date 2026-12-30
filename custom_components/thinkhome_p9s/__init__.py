@@ -29,7 +29,6 @@ from .const import (
     CONF_SHORT_ACK_COORD,
     CONF_CMD06_PREFERENCE,
     CONF_COORD_ID,
-    CONF_EARLY_ACK,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
     DEFAULT_PORT,
@@ -1159,6 +1158,12 @@ async def _setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coord_id: str = str(entry.data.get(CONF_COORD_ID) or "").upper()
     read_only: bool = bool(entry.options.get(CONF_READ_ONLY, False))
 
+    # Heartbeat adaptation is automatic, including for entries saved with it off.
+    if "early_ack_trial" in entry.options:
+        options = dict(entry.options)
+        del options["early_ack_trial"]
+        hass.config_entries.async_update_entry(entry, options=options)
+
     if entry.title == gateway_entry_title(host, coord_id, legacy=True):
         hass.config_entries.async_update_entry(entry, title=gateway_entry_title(host, coord_id))
 
@@ -1196,7 +1201,6 @@ async def _setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         endpoint_busy=lambda host, port: _occupied(hass, host, port),
         learned_short_heartbeat=bool(coord_id and entry.data.get(CONF_SHORT_ACK_COORD) == coord_id),
         learned_cmd06=entry.data.get(CONF_CMD06_PREFERENCE),
-        early_ack_enabled=lambda: entry.options.get(CONF_EARLY_ACK, True) is True,
         control_allowed=lambda: not runtime.unloading and not entry.options.get(CONF_READ_ONLY, False),
         owns_terminal=lambda tid: _owns_terminal(hass, client, tid),
         owns_gateway=lambda: _current_panel_entry() and not runtime.unloading and sum(
@@ -1320,12 +1324,6 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         return
 
     runtime.read_only = bool(entry.options.get(CONF_READ_ONLY, False))
-    if entry.options.get(CONF_EARLY_ACK, True) is not True:
-        preference = entry.data.get(CONF_CMD06_PREFERENCE)
-        if isinstance(preference, dict) and preference.get("early"):
-            data = dict(entry.data)
-            del data[CONF_CMD06_PREFERENCE]
-            hass.config_entries.async_update_entry(entry, data=data)
     ac_scan = bool(entry.options.get(CONF_AC_SCAN_ONCE, False))
     if ac_scan or entry.options.get(CONF_RESCAN_NOW, False):
         _LOGGER.info("Triggering immediate live P9S RS-485 re-scan for %s", runtime.client.host)

@@ -70,7 +70,8 @@ async def check(hass, legacy):
         kwargs.update(discovery_keys=MappingProxyType({}), subentries_data=())
     a, b = (ConfigEntry(
         version=3, minor_version=1, domain=DOMAIN, title="Test", unique_id=coord,
-        data={"host": f"192.0.2.{index}", "coord_id": coord}, source="user", options={}, **kwargs,
+        data={"host": f"192.0.2.{index}", "coord_id": coord}, source="user",
+        options={"early_ack_trial": index == 2} if legacy else {}, **kwargs,
     ) for index, coord in enumerate(("A0" * 8, "B0" * 8), 1))
     with patch.object(entries, "async_setup", AsyncMock(return_value=True)):
         await entries.async_add(a)
@@ -262,6 +263,7 @@ async def check(hass, legacy):
     # The real ConfigEntry update listener must not reload either connection.
     from custom_components.thinkhome_p9s import client as transport
 
+    assert "early_ack_trial" not in a.options and "early_ack_trial" not in b.options
     active, peer = client(a), client(b)
     with patch.object(transport, "monotonic", return_value=51) as clock:
         for _ in range(2):
@@ -287,9 +289,10 @@ async def check(hass, legacy):
     assert peer is client(b) and before_b == snapshot(b)
     entries.async_update_entry(a, options={**a.options, "early_ack_trial": False})
     await hass.async_block_till_done()
-    assert "cmd06_preference" not in a.data
+    assert a.data["cmd06_preference"]["early"]
     assert await entries.async_reload(a.entry_id)
-    assert client(a).heartbeat_diagnostics()["mode"] == "normal"
+    assert "early_ack_trial" not in a.options
+    assert client(a).heartbeat_diagnostics()["mode"] == "cmd06"
     assert peer is client(b) and before_b == snapshot(b)
     for entry in (a, b):
         assert await entries.async_unload(entry.entry_id)

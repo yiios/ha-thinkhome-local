@@ -281,7 +281,6 @@ class P9SClient:
         rediscover_cooldown: float = 60.0,
         learned_short_heartbeat: bool = False,
         learned_cmd06: dict | None = None,
-        early_ack_enabled: Callable[[], bool] | None = None,
         control_allowed: Callable[[], bool] | None = None,
         owns_terminal: Callable[[str], bool] | None = None,
         owns_gateway: Callable[[], bool] | None = None,
@@ -307,7 +306,6 @@ class P9SClient:
         self._heartbeat_mode = "short" if learned_short_heartbeat else "normal"
         self._heartbeat_stalls = 0
         self._heartbeat_retry_after = 0.0
-        self._early_enabled = early_ack_enabled or (lambda: True)
         self._early_count = 0
         self._early_trial = False
         self._heartbeat_fw: str | None = None
@@ -318,7 +316,6 @@ class P9SClient:
                 and isinstance(learned_cmd06, dict)
                 and learned_cmd06.get("coord_id") == self.expected_coord_id
                 and type(learned_cmd06.get("early")) is bool
-                and (not learned_cmd06["early"] or self._early_enabled())
                 and (learned_cmd06.get("fw") is None or isinstance(learned_cmd06["fw"], str))):
             self._heartbeat_mode = "cmd06"
             self._early_trial = learned_cmd06["early"]
@@ -380,7 +377,6 @@ class P9SClient:
         return {
             "short_heartbeat": self._heartbeat_mode in ("trial", "short"),
             "mode": self._heartbeat_mode,
-            "early_ack_enabled": self._early_enabled(),
             "early_disconnects": self._early_count,
             "early_ack_active": self._early_trial,
             "cmd06_restored": self._cmd06_restored,
@@ -407,7 +403,7 @@ class P9SClient:
             self._emit_event({"type": "heartbeat_preference", "short": mode == "short"})
 
     def _save_cmd06(self) -> None:
-        if self._cmd06_reset or (self._early_trial and not self._early_enabled()):
+        if self._cmd06_reset:
             return
         self._saved_fw = self._heartbeat_fw
         self._emit_event({"type": "heartbeat_preference", "short": False,
@@ -435,8 +431,7 @@ class P9SClient:
         """Change wire format only on a natural reconnect, never send a probe."""
         if self._heartbeat_mode == "normal":
             now = monotonic()
-            if (self._early_enabled() and now >= self._heartbeat_retry_after
-                    and session.early_disconnect(now)):
+            if now >= self._heartbeat_retry_after and session.early_disconnect(now):
                 self._heartbeat_stalls = 0
                 self._early_count += 1
                 if self._early_count >= 2:
@@ -452,7 +447,7 @@ class P9SClient:
                 self._set_heartbeat_mode("trial")
             return
 
-        if self._cmd06_reset or (self._early_trial and not self._early_enabled()):
+        if self._cmd06_reset:
             self._set_heartbeat_mode("normal")
             return
         if session.outcome in ("rescan", "stopped", "control_reconnect"):
@@ -2465,11 +2460,6 @@ class P9SClient:
         self._writer = writer
         self.state.upgrading = False
         self._clock_sync_pending = False
-        # Never change format on a live socket when the user opts out.
-        if not self._early_enabled():
-            self._early_count = 0
-            if self._early_trial:
-                self._set_heartbeat_mode("normal")
         session = self._hb_session = _HeartbeatSession(monotonic(), mode=self._heartbeat_mode)
         self._last_heartbeat = None
         self._last_live_signal = None

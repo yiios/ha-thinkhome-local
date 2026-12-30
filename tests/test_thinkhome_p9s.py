@@ -976,9 +976,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         )
         double = replace(single, received=2, normal_writes=2, last_beat=41,
                          last_rx=41, closed_discovery=46, outcome="read_timeout")
-        default = P9SClient("192.0.2.1")
-        enabled = True
-        client = P9SClient("192.0.2.2", early_ack_enabled=lambda: enabled)
+        client = P9SClient("192.0.2.2")
         with patch.object(mod, "monotonic", return_value=51) as clock:
             finish = client._finish_heartbeat_session
             for change in (dict(outcome="control_reconnect"), dict(outcome="rescan"),
@@ -990,10 +988,9 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                 finish(single)
                 finish(replace(single, **change))
                 self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], 0, change)
-            other = P9SClient("192.0.2.3", early_ack_enabled=lambda: True)
+            other = P9SClient("192.0.2.3")
             for count, sample in enumerate((double, single), 1):
                 clock.return_value = 89 if sample is double else 51
-                default._finish_heartbeat_session(sample)
                 if count == 1:
                     other._finish_heartbeat_session(sample)
                 finish(sample)
@@ -1002,7 +999,6 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], count)
             self.assertEqual(other.heartbeat_diagnostics()["early_disconnects"], 1)
             self.assertEqual(other.heartbeat_diagnostics()["mode"], "normal")
-            self.assertEqual(default.heartbeat_diagnostics()["mode"], "cmd06_trial")
             self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
             self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
             trial = mod._HeartbeatSession(started=51, mode="cmd06_trial")
@@ -1022,20 +1018,17 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 finish(shifted)
             self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
-            enabled = False
             finish(replace(shifted, mode="cmd06_trial", outcome="rescan"))
-            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
-            self.assertFalse(client.heartbeat_diagnostics()["early_ack_active"])
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
 
-    async def test_early_trial_wire_and_opt_out(self):
+    async def test_early_trial_wire_and_reconnect(self):
         from unittest.mock import patch
         from custom_components.thinkhome_p9s import client as mod
 
-        enabled = True
         client = P9SClient(
             "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
             post_login_wait=0.01, bind_interval=0.001, reconnect_delays=(0.04,),
-            discovery_window=0.02, read_timeout=4, early_ack_enabled=lambda: enabled,
+            discovery_window=0.02, read_timeout=4,
         )
         beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
         with patch.object(mod, "monotonic", return_value=51.0) as clock:
@@ -1049,8 +1042,6 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                 writer = self.mock._writers[-1]
                 for count, offset in enumerate((20, 40, 65, 85, 105, 125, 145), 1):
                     clock.return_value = 51 + offset
-                    if count == 7:
-                        enabled = False
                     writer.write(beat)
                     await writer.drain()
                     await self._wait_until(lambda: self.mock.hb_acks_received == count)
@@ -1066,10 +1057,10 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.mock.login_count, 1)
                 writer.close()
                 await self._wait_until(lambda: self.mock.login_count == 2 and client.state.ready)
-                self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+                self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06")
                 self.mock._writers[-1].write(beat)
                 await self._wait_until(lambda: self.mock.hb_acks_received == 8)
-                self.assertEqual(self.mock.heartbeat_frames[-1], build_cmd16_heartbeat_ack(0))
+                self.assertEqual(self.mock.heartbeat_frames[-1], bytes.fromhex("5AA5000106F95BB5"))
                 self.assertFalse(self.mock.cmd10_received)
             finally:
                 await client.stop()
@@ -1199,7 +1190,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         flow = ThinkHomeP9SOptionsFlow(entry)
         with patch.object(flow, "async_show_form", side_effect=lambda **kw: kw) as show:
             await flow.async_step_init()
-            self.assertIn("early_ack_trial", show.call_args.kwargs["data_schema"])
+            self.assertNotIn("early_ack_trial", show.call_args.kwargs["data_schema"])
             self.assertNotIn("short_heartbeat", show.call_args.kwargs["data_schema"])
 
         async def load():
@@ -1209,15 +1200,10 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
 
         client = await load()
         self.assertFalse(client.heartbeat_diagnostics()["short_heartbeat"])
-        self.assertTrue(client.heartbeat_diagnostics()["early_ack_enabled"])
+        self.assertNotIn("early_ack_enabled", client.heartbeat_diagnostics())
         with patch.object(flow, "async_create_entry", side_effect=lambda **kw: kw):
-            saved = await flow.async_step_init({"early_ack_trial": True})
-            self.assertEqual(saved["data"], {**entry.options, "early_ack_trial": True})
-            entry.options = saved["data"]
-            self.assertTrue(client.heartbeat_diagnostics()["early_ack_enabled"])
-            saved = await flow.async_step_init({"early_ack_trial": False})
-            entry.options = saved["data"]
-            self.assertFalse(client.heartbeat_diagnostics()["early_ack_enabled"])
+            saved = await flow.async_step_init({"early_ack_trial": False, "read_only": True})
+            self.assertEqual(saved["data"], {**entry.options, "read_only": True})
         client._set_heartbeat_mode("trial")
         self.assertFalse(updates)
         client._set_heartbeat_mode("short")

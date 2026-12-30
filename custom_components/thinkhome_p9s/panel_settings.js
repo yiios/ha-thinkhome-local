@@ -276,7 +276,7 @@
       close.textContent = t("关闭", "Close");
       close.classList.remove("th-primary");
       if (direct) {
-        heading.textContent += " · 1.2.1";
+        heading.textContent += " · 1.2.2";
         const draw = diagram(form);
         form.append(node("p", label("description")));
         const rows = JSON.parse(meta.bindings || "[]");
