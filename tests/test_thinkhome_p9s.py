@@ -991,24 +991,26 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                 finish(replace(single, **change))
                 self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], 0, change)
             other = P9SClient("192.0.2.3", early_ack_enabled=lambda: True)
-            for count, sample in enumerate((double, single, double, single), 1):
+            for count, sample in enumerate((double, single), 1):
                 clock.return_value = 89 if sample is double else 51
                 default._finish_heartbeat_session(sample)
-                if count <= 2:
+                if count == 1:
                     other._finish_heartbeat_session(sample)
                 finish(sample)
-                if count < 4:
+                if count < 2:
                     self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
                     self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], count)
-            self.assertEqual(other.heartbeat_diagnostics()["early_disconnects"], 2)
+            self.assertEqual(other.heartbeat_diagnostics()["early_disconnects"], 1)
             self.assertEqual(other.heartbeat_diagnostics()["mode"], "normal")
-            self.assertEqual(default.heartbeat_diagnostics()["mode"], "normal")
+            self.assertEqual(default.heartbeat_diagnostics()["mode"], "cmd06_trial")
             self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
             self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
             trial = mod._HeartbeatSession(started=51, mode="cmd06_trial")
             finish(replace(trial, outcome="rescan"))
             self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
             finish(replace(trial, outcome="ConnectionResetError"))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
+            finish(replace(trial, ready=52, outcome="ConnectionResetError"))
             self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
             self.assertEqual(client.heartbeat_diagnostics()["cooldown_s"], 1800)
             for _ in range(5):
@@ -1017,7 +1019,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             clock.return_value = 2051
             shifted = replace(single, started=2000, ready=2001, first_beat=2021,
                               last_beat=2021, last_rx=2021)
-            for _ in range(4):
+            for _ in range(2):
                 finish(shifted)
             self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
             enabled = False
@@ -1037,7 +1039,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         )
         beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
         with patch.object(mod, "monotonic", return_value=51.0) as clock:
-            for _ in range(4):
+            for _ in range(2):
                 client._finish_heartbeat_session(mod._HeartbeatSession(
                     started=0, ready=1, received=1, normal_writes=1, first_beat=21,
                     last_beat=21, last_rx=21, outcome="ConnectionResetError"))
@@ -1123,7 +1125,9 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.mock.hb_acks_received, 16)
                 self.assertEqual(self.mock.login_count, 4)
                 self.assertFalse(self.mock.cmd10_received)
-                self.assertFalse([e for e in events if e["type"] == "heartbeat_preference"])
+                saved, = [e for e in events if e["type"] == "heartbeat_preference"]
+                self.assertEqual(saved["cmd06"]["coord_id"], self.gateway_coord)
+                self.assertFalse(saved["cmd06"]["early"])
                 clock.return_value += 48
                 await self._wait_until(lambda: client.heartbeat_diagnostics()["mode"] == "normal")
                 self.assertEqual(client.heartbeat_diagnostics()["cooldown_s"], 1800)
@@ -1205,7 +1209,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
 
         client = await load()
         self.assertFalse(client.heartbeat_diagnostics()["short_heartbeat"])
-        self.assertFalse(client.heartbeat_diagnostics()["early_ack_enabled"])
+        self.assertTrue(client.heartbeat_diagnostics()["early_ack_enabled"])
         with patch.object(flow, "async_create_entry", side_effect=lambda **kw: kw):
             saved = await flow.async_step_init({"early_ack_trial": True})
             self.assertEqual(saved["data"], {**entry.options, "early_ack_trial": True})
@@ -1225,6 +1229,8 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await load()).heartbeat_diagnostics()["mode"], "normal")
         entry.data = {**entry.data, "coord_id": self.gateway_coord}
         restored._set_heartbeat_mode("normal")
+        self.assertEqual(len(updates), 1)  # Stale runtime cannot erase a replacement's preference.
+        (await load())._set_heartbeat_mode("normal")
         self.assertEqual(len(updates), 2)
         self.assertEqual(entry.data, {"host": "192.0.2.9", "coord_id": self.gateway_coord})
         self.assertEqual((await load()).heartbeat_diagnostics()["mode"], "normal")

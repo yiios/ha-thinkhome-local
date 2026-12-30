@@ -54,7 +54,7 @@ async def exercise(path, legacy):
             await hass.async_stop(force=True)
             logging.getLogger().removeHandler(handler)
     assert not errors, errors
-    print("PASS", const.__version__, "legacy" if legacy else "empty", "reverse, reload, names, AC, P4DC, automation")
+    print("PASS", const.__version__, "legacy" if legacy else "empty", "reverse, reload, names, AC, P4DC, automation, heartbeat persistence")
 
 
 async def check(hass, legacy):
@@ -259,6 +259,38 @@ async def check(hass, legacy):
         assert before_b == snapshot(b)
         await hass.services.async_call("light", "turn_on", {"entity_id": "light.dimmable"}, blocking=True)
         client(a).async_set_dimmer_brightness.assert_awaited_once_with(P4DC, 1, 37, wait_ack=False)
+    # The real ConfigEntry update listener must not reload either connection.
+    from custom_components.thinkhome_p9s import client as transport
+
+    active, peer = client(a), client(b)
+    with patch.object(transport, "monotonic", return_value=51) as clock:
+        for _ in range(2):
+            active._finish_heartbeat_session(transport._HeartbeatSession(
+                started=0, ready=1, received=1, normal_writes=1, first_beat=21,
+                last_beat=21, last_rx=21, outcome="ConnectionResetError"))
+        assert active.heartbeat_diagnostics()["mode"] == "cmd06_trial"
+        active._hb_session = transport._HeartbeatSession(started=0, ready=1, mode="cmd06_trial")
+        active._send_raw = AsyncMock()
+        frame, = protocol.StreamParser5A().feed(protocol.build_5a(0, 4, bytes.fromhex(a.unique_id)))
+        for offset in (20, 40, 65, 85, 105, 125):
+            assert "cmd06_preference" not in a.data
+            clock.return_value = offset
+            await active._handle_frame(frame)
+        assert active._send_raw.await_count == 6
+    await hass.async_block_till_done()
+    assert active is client(a) and peer is client(b)
+    assert a.data["cmd06_preference"]["coord_id"] == a.unique_id
+    assert "cmd06_preference" not in b.data
+    assert await entries.async_reload(a.entry_id)
+    assert client(a).heartbeat_diagnostics()["cmd06_restored"]
+    assert client(a).heartbeat_diagnostics()["mode"] == "cmd06"
+    assert peer is client(b) and before_b == snapshot(b)
+    entries.async_update_entry(a, options={**a.options, "early_ack_trial": False})
+    await hass.async_block_till_done()
+    assert "cmd06_preference" not in a.data
+    assert await entries.async_reload(a.entry_id)
+    assert client(a).heartbeat_diagnostics()["mode"] == "normal"
+    assert peer is client(b) and before_b == snapshot(b)
     for entry in (a, b):
         assert await entries.async_unload(entry.entry_id)
 

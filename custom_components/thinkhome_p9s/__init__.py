@@ -27,6 +27,7 @@ from .discovery import GatewayDiscovery, GatewaySearch, subnet_prefix_from_ip
 from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_SHORT_ACK_COORD,
+    CONF_CMD06_PREFERENCE,
     CONF_COORD_ID,
     CONF_EARLY_ACK,
     CONF_READ_ONLY,
@@ -1194,7 +1195,8 @@ async def _setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         rediscover_fn=_rediscover,
         endpoint_busy=lambda host, port: _occupied(hass, host, port),
         learned_short_heartbeat=bool(coord_id and entry.data.get(CONF_SHORT_ACK_COORD) == coord_id),
-        early_ack_enabled=lambda: entry.options.get(CONF_EARLY_ACK, False) is True,
+        learned_cmd06=entry.data.get(CONF_CMD06_PREFERENCE),
+        early_ack_enabled=lambda: entry.options.get(CONF_EARLY_ACK, True) is True,
         control_allowed=lambda: not runtime.unloading and not entry.options.get(CONF_READ_ONLY, False),
         owns_terminal=lambda tid: _owns_terminal(hass, client, tid),
         owns_gateway=lambda: _current_panel_entry() and not runtime.unloading and sum(
@@ -1231,7 +1233,13 @@ async def _setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ev_type = ev.get("type")
         if ev_type == "heartbeat_preference" and coord_id:
             # Store only a proven preference, bound to gateway identity, never its IP.
+            if (hass.data.get(DOMAIN, {}).get(entry.entry_id) is not runtime
+                    or runtime.unloading or str(entry.data.get(CONF_COORD_ID) or "").upper() != coord_id):
+                return
             data = dict(entry.data)
+            data.pop(CONF_CMD06_PREFERENCE, None)
+            if ev.get("cmd06"):
+                data[CONF_CMD06_PREFERENCE] = ev["cmd06"]
             if ev["short"]:
                 data[CONF_SHORT_ACK_COORD] = coord_id
             else:
@@ -1312,6 +1320,12 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
         return
 
     runtime.read_only = bool(entry.options.get(CONF_READ_ONLY, False))
+    if entry.options.get(CONF_EARLY_ACK, True) is not True:
+        preference = entry.data.get(CONF_CMD06_PREFERENCE)
+        if isinstance(preference, dict) and preference.get("early"):
+            data = dict(entry.data)
+            del data[CONF_CMD06_PREFERENCE]
+            hass.config_entries.async_update_entry(entry, data=data)
     ac_scan = bool(entry.options.get(CONF_AC_SCAN_ONCE, False))
     if ac_scan or entry.options.get(CONF_RESCAN_NOW, False):
         _LOGGER.info("Triggering immediate live P9S RS-485 re-scan for %s", runtime.client.host)

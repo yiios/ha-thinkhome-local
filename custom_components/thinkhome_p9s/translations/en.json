@@ -158,7 +158,7 @@
         "description": "All discovered lighting (P8C), breakers (P9C), central AC (P9X-KT), floor heating (P9X-DN), and motorized curtains (P9X-CL) are controllable by default. Devices are dynamically fetched from the gateway on every connection.",
         "data": {
           "panel": "Panel keys (open registration and calibration, ignoring other changes on this page)",
-          "early_ack_trial": "Try 06 on this gateway after four early heartbeat disconnects (experimental)",
+          "early_ack_trial": "Automatically adapt heartbeat replies for repeated early disconnects (recommended)",
           "read_only": "Global read-only observation mode (block all control writes)",
           "rescan_now": "Rescan the RS-485 bus now",
           "ac_scan_once": "Observe AC zones once (reconnect this gateway and extend discovery to 90 seconds, no pairing)",

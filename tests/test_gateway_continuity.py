@@ -89,3 +89,139 @@ class TestGatewayContinuity(unittest.IsolatedAsyncioTestCase):
                 await client.stop()
             for gateway in gateways:
                 await gateway.stop()
+
+
+class TestHeartbeatPreference(unittest.IsolatedAsyncioTestCase):
+    """Real entry setup and frame handler, with isolated storage and a synthetic clock."""
+
+    def setUp(self):
+        from custom_components.thinkhome_p9s import client as mod
+
+        self.mod = mod
+        self.clock = self.enterContext(patch.object(mod, "monotonic", return_value=51))
+        self.enterContext(patch.object(mod.P9SClient, "start", new_callable=AsyncMock))
+        self.hass = SimpleNamespace(
+            data={}, bus=SimpleNamespace(async_listen_once=lambda *args: lambda: None),
+            config_entries=SimpleNamespace(
+                async_update_entry=lambda entry, *, data: setattr(entry, "data", data),
+                async_forward_entry_setups=AsyncMock(),
+            ),
+        )
+        self.entries = [
+            SimpleNamespace(
+                data={"host": f"192.0.2.{i}", "coord_id": f"{i:016X}"}, entry_id=str(i),
+                title="Gateway", options={}, async_on_unload=self.addCleanup,
+                add_update_listener=lambda fn: lambda: None,
+            ) for i in (1, 2)
+        ]
+
+    async def load(self, index=0):
+        entry = self.entries[index]
+        await pkg.async_setup_entry(self.hass, entry)
+        client = pkg.get_runtime(self.hass, entry).client
+        client._send_raw = AsyncMock()
+        client.state.connected = client.state.ready = True
+        return client
+
+    def early(self, client):
+        for _ in range(2):
+            client._finish_heartbeat_session(self.mod._HeartbeatSession(
+                started=0, ready=1, received=1, normal_writes=1, first_beat=21,
+                last_beat=21, last_rx=21, outcome="ConnectionResetError"))
+
+    def begin(self, client):
+        client._hb_session = self.mod._HeartbeatSession(
+            started=0, ready=1, mode=client.heartbeat_diagnostics()["mode"])
+
+    async def receive(self, client, version=None, coord=None):
+        data = bytes.fromhex(coord or client.expected_coord_id)
+        if version:
+            data += bytes((0, 2, 5, 0, 0, *version))
+        frame, = fx.StreamParser5A().feed(fx.build_5a(0, 7 if version else 4, data))
+        await client._handle_frame(frame)
+
+    async def learn(self, client):
+        self.early(client)
+        self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
+        self.begin(client)
+        await self.receive(client, (3, 15, 1))
+        for offset in (20, 40, 65, 85, 105, 125):
+            self.assertNotIn("cmd06_preference", self.entries[0].data)
+            self.clock.return_value = offset
+            await self.receive(client)
+        self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06")
+        self.assertEqual(client._send_raw.await_count, 6)
+        self.assertEqual(self.entries[0].data["cmd06_preference"],
+                         dict(coord_id=client.expected_coord_id, fw="3.15.1", early=True))
+
+    async def test_automatic_reload_dhcp_and_isolated_revert(self):
+        first, peer = await self.load(), await self.load(1)
+        await self.learn(first)
+        self.assertNotIn("cmd06_preference", self.entries[1].data)
+        self.entries[0].data["host"] = "192.0.2.8"
+        restored = await self.load()
+        self.assertTrue(restored.heartbeat_diagnostics()["cmd06_restored"])
+        self.begin(restored)
+        await self.receive(restored)
+        restored._send_raw.assert_awaited_once_with(bytes.fromhex("5AA5000106F95BB5"))
+        restored._hb_session.outcome = "read_timeout"
+        restored._finish_heartbeat_session(restored._hb_session)
+        self.assertEqual(restored.heartbeat_diagnostics()["cooldown_s"], 1800)
+        self.assertNotIn("cmd06_preference", self.entries[0].data)
+        self.assertEqual((await self.load()).heartbeat_diagnostics()["mode"], "normal")
+        self.assertEqual(peer.heartbeat_diagnostics()["cooldown_s"], 0)
+        self.assertEqual(peer.heartbeat_diagnostics()["mode"], "normal")
+        peer._send_raw.assert_not_awaited()
+
+    async def test_explicit_opt_out_and_other_gateway_cannot_inherit(self):
+        entry = self.entries[0]
+        entry.options["early_ack_trial"] = False
+        client = await self.load()
+        self.early(client)
+        self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+        entry.options["early_ack_trial"] = True
+        await self.learn(client)
+        entry.data["coord_id"] = "F" * 16
+        self.assertEqual((await self.load()).heartbeat_diagnostics()["mode"], "normal")
+        entry.data["coord_id"] = client.expected_coord_id
+        restored = await self.load()
+        self.assertEqual(restored.heartbeat_diagnostics()["mode"], "cmd06")
+        entry.options["early_ack_trial"] = False
+        await pkg._async_update_listener(self.hass, entry)
+        self.assertNotIn("cmd06_preference", entry.data)
+        self.assertEqual((await self.load()).heartbeat_diagnostics()["mode"], "normal")
+
+    async def test_changed_firmware_before_first_ack_and_after_reply(self):
+        await self.learn(await self.load())
+        entry = self.entries[0]
+        original = entry.data.copy()
+        for already_sent in (False, True):
+            entry.data = original.copy()
+            client = await self.load()
+            self.begin(client)
+            await self.receive(client, (4, 0, 0), "F" * 16)
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06")
+            if already_sent:
+                await self.receive(client)
+            await self.receive(client, (4, 0, 0))
+            self.assertNotIn("cmd06_preference", entry.data)
+            await self.receive(client)
+            expected = 6 if already_sent else 0x16
+            self.assertEqual([call.args[0][4] for call in client._send_raw.await_args_list],
+                             [expected] * (1 + already_sent))
+            client._hb_session.outcome = "rescan"
+            client._finish_heartbeat_session(client._hb_session)
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+
+    async def test_verified_mode_survives_planned_stop_and_failed_challenge(self):
+        await self.learn(await self.load())
+        client = await self.load()
+        for result in ("stopped", "rescan", "control_reconnect", "_WrongGatewayError"):
+            client._finish_heartbeat_session(self.mod._HeartbeatSession(
+                started=0, mode="cmd06", outcome=result))
+            self.assertIn("cmd06_preference", self.entries[0].data)
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06")
+        client._finish_heartbeat_session(self.mod._HeartbeatSession(
+            started=0, ready=1, mode="cmd06", outcome="read_timeout"))
+        self.assertNotIn("cmd06_preference", self.entries[0].data)
+        self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")

@@ -17,6 +17,7 @@ DEFAULT_DISCOVERY_POST_SECONDS = 10.0
 
 # Gateway identity and learned protocol preference. Devices are discovered live.
 CONF_SHORT_ACK_COORD = "short_ack_coord"
+CONF_CMD06_PREFERENCE = "cmd06_preference"
 CONF_COORD_ID = "coord_id"
 CONF_SUBNET = "subnet"
 

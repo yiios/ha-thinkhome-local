@@ -280,6 +280,7 @@ class P9SClient:
         rediscover_after_failures: int = 4,
         rediscover_cooldown: float = 60.0,
         learned_short_heartbeat: bool = False,
+        learned_cmd06: dict | None = None,
         early_ack_enabled: Callable[[], bool] | None = None,
         control_allowed: Callable[[], bool] | None = None,
         owns_terminal: Callable[[str], bool] | None = None,
@@ -306,9 +307,24 @@ class P9SClient:
         self._heartbeat_mode = "short" if learned_short_heartbeat else "normal"
         self._heartbeat_stalls = 0
         self._heartbeat_retry_after = 0.0
-        self._early_enabled = early_ack_enabled or (lambda: False)
+        self._early_enabled = early_ack_enabled or (lambda: True)
         self._early_count = 0
         self._early_trial = False
+        self._heartbeat_fw: str | None = None
+        self._cmd06_reset = False
+        # Never reuse a preference by IP. Older gateways may omit firmware.
+        self._cmd06_restored = False
+        if (not learned_short_heartbeat and self.expected_coord_id
+                and isinstance(learned_cmd06, dict)
+                and learned_cmd06.get("coord_id") == self.expected_coord_id
+                and type(learned_cmd06.get("early")) is bool
+                and (not learned_cmd06["early"] or self._early_enabled())
+                and (learned_cmd06.get("fw") is None or isinstance(learned_cmd06["fw"], str))):
+            self._heartbeat_mode = "cmd06"
+            self._early_trial = learned_cmd06["early"]
+            self._heartbeat_fw = learned_cmd06.get("fw")
+            self._cmd06_restored = True
+        self._saved_fw = self._heartbeat_fw
         self._hb_session: _HeartbeatSession | None = None
         self._hb_history: deque[dict] = deque(maxlen=16)
         self._control_allowed = control_allowed
@@ -367,6 +383,8 @@ class P9SClient:
             "early_ack_enabled": self._early_enabled(),
             "early_disconnects": self._early_count,
             "early_ack_active": self._early_trial,
+            "cmd06_restored": self._cmd06_restored,
+            "reset_on_reconnect": self._cmd06_reset,
             "consecutive_stalls": self._heartbeat_stalls,
             "cooldown_s": round(max(0.0, self._heartbeat_retry_after - monotonic()), 1),
             "current": self._hb_session.snapshot() if self._hb_session else None,
@@ -381,8 +399,37 @@ class P9SClient:
             self._early_trial = False
         self._heartbeat_stalls = 0
         _LOGGER.info("P9S heartbeat reply %s -> %s", previous, mode)
-        if (previous == "short") != (mode == "short"):
+        self._cmd06_restored = False
+        self._cmd06_reset = False
+        if mode == "cmd06":
+            self._save_cmd06()
+        elif previous in ("short", "cmd06") or mode == "short":
             self._emit_event({"type": "heartbeat_preference", "short": mode == "short"})
+
+    def _save_cmd06(self) -> None:
+        if self._cmd06_reset or (self._early_trial and not self._early_enabled()):
+            return
+        self._saved_fw = self._heartbeat_fw
+        self._emit_event({"type": "heartbeat_preference", "short": False,
+                          "cmd06": {"coord_id": self.expected_coord_id,
+                                    "early": self._early_trial, "fw": self._heartbeat_fw}})
+
+    def _observe_heartbeat_fw(self, version: str, session: _HeartbeatSession) -> None:
+        previous = self._heartbeat_fw
+        self._heartbeat_fw = version
+        if self._heartbeat_mode != "cmd06" or self._cmd06_reset or previous == version:
+            return
+        if not previous:
+            if session.sustained_replies():
+                self._save_cmd06()
+            return
+        # Forget the preference immediately. Never mix formats after replying.
+        if session.received:
+            self._cmd06_reset = True
+            self._emit_event({"type": "heartbeat_preference", "short": False})
+        else:
+            self._set_heartbeat_mode("normal")
+            session.mode = "normal"
 
     def _finish_heartbeat_session(self, session: _HeartbeatSession) -> None:
         """Change wire format only on a natural reconnect, never send a probe."""
@@ -392,7 +439,7 @@ class P9SClient:
                     and session.early_disconnect(now)):
                 self._heartbeat_stalls = 0
                 self._early_count += 1
-                if self._early_count >= 4:
+                if self._early_count >= 2:
                     self._early_trial = True
                     self._set_heartbeat_mode("cmd06_trial")
                 return
@@ -405,19 +452,22 @@ class P9SClient:
                 self._set_heartbeat_mode("trial")
             return
 
-        if self._early_trial and not self._early_enabled():
+        if self._cmd06_reset or (self._early_trial and not self._early_enabled()):
             self._set_heartbeat_mode("normal")
             return
         if session.outcome in ("rescan", "stopped", "control_reconnect"):
             return
-        # Only the opt-in early trial backs off on a natural zero-beat failure.
-        if not session.received and not self._early_trial:
+        # A failed challenge or wrong gateway never tested the learned reply.
+        if not session.received and (session.ready is None or self._heartbeat_mode in ("trial", "short")):
             return
         # The original three-beat path must reproduce the stall with short 16 first.
         if self._heartbeat_mode == "trial" and session.mode == "trial" and session.third_beat_timeout():
             self._set_heartbeat_mode("cmd06_trial")
             return
         if self._heartbeat_mode == "short" and session.sustained_replies():
+            return
+        if (self._heartbeat_mode == "cmd06" and session.sustained_replies()
+                and session.outcome not in ("read_timeout", "heartbeat_write_failed")):
             return
         self._heartbeat_retry_after = monotonic() + 30 * 60
         self._set_heartbeat_mode("normal")
@@ -2198,8 +2248,9 @@ class P9SClient:
                     if self._heartbeat_mode == "trial":
                         self._set_heartbeat_mode("short")
                     elif self._heartbeat_mode == "cmd06_trial":
-                        # Experimental: retain in memory only, never on disk.
                         self._set_heartbeat_mode("cmd06")
+                    elif self._heartbeat_mode == "cmd06" and self._heartbeat_fw != self._saved_fw:
+                        self._save_cmd06()
                 session.max_write_ms = max(session.max_write_ms, elapsed_ms)
             _LOGGER.debug("P9S TX cmd=0x%02X bytes=%d write_ms=%.2f", ack[4], len(ack), elapsed_ms)
 
@@ -2224,6 +2275,9 @@ class P9SClient:
             if self.ac_scan is not None:
                 self.ac_scan.heartbeat()
         for ev in events:
+            if (session and ev.get("type") == "gateway_fw" and self.expected_coord_id
+                    and frame.data[:8].hex().upper() == self.state.coord_id == self.expected_coord_id):
+                self._observe_heartbeat_fw(ev["fw_version"], session)
             if ev.get("type") in ("panel_key_bind", "panel_key_learn"):
                 self._keys.report(ev)
                 continue

@@ -625,7 +625,7 @@ class ThinkHomeP9SOptionsFlow(panel_flow.PanelFlow, config_entries.OptionsFlow):
                 ): bool,
                 vol.Optional(
                     CONF_EARLY_ACK,
-                    default=bool(opts.get(CONF_EARLY_ACK, False)),
+                    default=opts.get(CONF_EARLY_ACK, True) is True,
                 ): bool,
                 vol.Optional(CONF_AC_SCAN_ONCE, default=False): bool,
                 vol.Optional("repair", default=False): bool,
