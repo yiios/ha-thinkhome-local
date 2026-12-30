@@ -30,7 +30,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import BREAKER_HW_TYPES, FAM_ENV_SENSOR, HW_TYPE_ENV_SENSOR, HW_TYPE_K8PRO, HW_TYPE_PANEL_16, PANEL_CLIMATE_TYPE_MAP
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 from .protocol import P9SStateStore
 
 
@@ -452,8 +452,28 @@ class DynamicSensorManager:
                         if s.last_panel_button_event and s.last_panel_button_event.get("tid") == t
                         else None
                     )
+                    snap = self._runtime.client.panel_snapshot()
+                    rows = [
+                        {"key_num": origin["key_num"], "gesture": origin["gesture"],
+                         "state": row["state"], "source": row["source"], "updated_at": row["updated_at"]}
+                        for row in snap["records"]
+                        if (origin := row["slot"] or row["binding"])["panel_tid"] == t
+                    ]
+                    pending = snap["pending"]
                     return {
                         "key_bindings": kbs,
+                        "key_records": rows,
+                        "history_count": sum(r["state"] == "history" for r in rows),
+                        "operator_original_count": sum(
+                            r["slot"]["panel_tid"] == t for r in snap["evidence"].get("originals", [])
+                        ),
+                        "pending": bool(pending and (
+                            not pending["intent"]["slot"] or pending["intent"]["slot"]["panel_tid"] == t
+                        )),
+                        "review_required": bool(snap["storage_error"]) or any(
+                            not b["slot"] or b["slot"]["panel_tid"] == t for b in snap["blocks"]
+                        ),
+                        "storage_error": bool(snap["storage_error"]),
                         "climate_bindings": cbs,
                         "key_leds": leds,
                         "learning_active": s.panel_learning_active,
@@ -486,6 +506,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "sensor", async_add_entities)
     manager = DynamicSensorManager(runtime, async_add_entities)
     async_add_entities(manager.build_gateway_sensors())
     unsub = runtime.client.add_listener(manager.sync_live_entities)

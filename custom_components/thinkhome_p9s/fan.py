@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import FA_FAN_MAP, FA_MODE_MAP, HW_TYPE_P9X_XF, PRESET_TO_FA_MODE
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 from .protocol import (
     FA_OP_FAN,
     FA_OP_MODE,
@@ -60,6 +60,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "fan", async_add_entities)
     manager = DynamicFreshAirManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)

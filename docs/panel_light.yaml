@@ -1,0 +1,16 @@
+# 在单条自动化的 YAML 编辑器使用。请替换全部五项事件数据和目标实体。
+alias: 面板双击打开另一品牌的灯
+trigger:
+  - platform: event
+    event_type: thinkhome_p9s_button_press
+    event_data:
+      entry_id: "REPLACE_ENTRY_ID"
+      coord_id: "REPLACE_COORD_ID"
+      terminal_id: "REPLACE_TERMINAL_ID"
+      key_num: 3
+      gesture_semantic: "double"
+action:
+  - service: light.turn_on
+    target:
+      entity_id: light.replace_me
+mode: single

@@ -5,12 +5,15 @@ import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
+from ipaddress import IPv4Address, IPv4Network
 import logging
+from pathlib import Path
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
@@ -20,10 +23,12 @@ except ImportError:  # pragma: no cover - lightweight offline unit test stubs
     Store = None  # type: ignore[assignment,misc]
 
 from .client import P9SClient
+from .discovery import GatewayDiscovery, GatewaySearch, subnet_prefix_from_ip
 from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_SHORT_ACK_COORD,
     CONF_COORD_ID,
+    CONF_EARLY_ACK,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
     DEFAULT_PORT,
@@ -35,6 +40,9 @@ from .const import (
     EVENT_WORK_REMINDER,
     FAM_CURTAIN,
     FAM_KEYPAD_10,
+    FAM_PANEL_BIND,
+    FAM_PANEL_BIND_EXT,
+    FAM_PANEL_SYNC,
     NAME_TO_PANEL_CLIMATE_TYPE,
     NAME_TO_PANEL_CURTAIN_ACTION,
     NAME_TO_PANEL_GESTURE,
@@ -50,12 +58,14 @@ from .const import (
     PANEL_ITEM_TIME,
     PANEL_NIGHT_MODE_MAP,
     PANEL_OP_BG_COLOR,
+    PANEL_OP_CLIMATE_BIND,
     PANEL_OP_IND_COLOR,
     PANEL_TARGET_TYPE_MAP,
     PLATFORMS,
     STORAGE_KEY_BINDINGS,
     STORAGE_VERSION_BINDINGS,
 )
+from .panel_store import PanelStore
 from .protocol import (
     FA_OP_AREFACTION,
     FA_OP_ASSIST_WARM,
@@ -80,6 +90,7 @@ class ThinkHomeRuntime:
     coord_id: str
     read_only: bool = False
     bindings_store: Any = None
+    unloading: bool = False
 
     @property
     def terminals(self) -> dict[str, DiscoveredTerminal]:
@@ -88,15 +99,45 @@ class ThinkHomeRuntime:
 
     @property
     def write_allowed(self) -> bool:
-        return not self.read_only
+        return not self.read_only and not self.unloading
 
-    async def async_save_panel_bindings(self) -> None:
-        if self.bindings_store is None:
-            return
+
+def panel_authorizer(hass: HomeAssistant, entry: ConfigEntry, runtime: ThinkHomeRuntime, user_id: str):
+    """Bind a trusted HA request identity to this live instance, never to form data."""
+    async def authorize() -> bool:
+        if not isinstance(user_id, str) or not user_id.strip() or entry is None:
+            return False
         try:
-            await self.bindings_store.async_save(self.client.state.export_panel_bindings())
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Failed persisting ThinkHome panel bindings: %s", err)
+            user = await hass.auth.async_get_user(user_id)
+            return bool(
+                user and user.is_admin is True and user.is_active is True
+                and getattr(user, "id", user_id) == user_id
+                and entry.entry_id not in hass.data.get(_TRANSITIONS, ())
+                and hass.config_entries.async_get_entry(entry.entry_id) is entry
+                and hass.data.get(DOMAIN, {}).get(entry.entry_id) is runtime
+                and runtime.write_allowed and not entry.options.get(CONF_READ_ONLY, False)
+                and entry.data.get(CONF_COORD_ID, "").upper() == runtime.coord_id
+                and runtime.client.state.coord_id == runtime.coord_id
+                and sum(isinstance(rt, ThinkHomeRuntime) and rt.coord_id == runtime.coord_id
+                        for rt in hass.data[DOMAIN].values()) == 1
+            )
+        except Exception:  # An unavailable auth provider cannot authorize a write.
+            return False
+
+    return authorize
+
+
+async def _panel_service_auth(hass: HomeAssistant, call: Any, rt: ThinkHomeRuntime):
+    user_id = getattr(getattr(call, "context", None), "user_id", None)
+    if not user_id or {"authorize", "register_spare", "spare_grant", "evidence", "originals"} & call.data.keys():
+        raise HomeAssistantError("仅限管理员，备用手势请通过面板按键流程单独登记。")
+    entry_id = next((k for k, value in hass.data[DOMAIN].items() if value is rt), None)
+    get_entry = getattr(getattr(hass, "config_entries", None), "async_get_entry", None)
+    entry = get_entry(entry_id) if entry_id and get_entry else None
+    authorize = panel_authorizer(hass, entry, rt, user_id)
+    if not await authorize():
+        raise HomeAssistantError("请核对管理员权限、网关归属及只读设置。")
+    return authorize
 
 
 def _service_tid(raw: Any) -> str:
@@ -108,7 +149,7 @@ def _service_tid(raw: Any) -> str:
         raise HomeAssistantError(str(err)) from err
 
 
-def _resolve_runtime_for_tid(hass: HomeAssistant, tid: str) -> ThinkHomeRuntime:
+def _resolve_runtime_for_tid(hass: HomeAssistant, tid: str, *, strict: bool = False) -> ThinkHomeRuntime:
     entries: dict[str, Any] = hass.data.get(DOMAIN, {})
     runtimes = [v for v in entries.values() if isinstance(v, ThinkHomeRuntime)]
     if not runtimes:
@@ -117,7 +158,7 @@ def _resolve_runtime_for_tid(hass: HomeAssistant, tid: str) -> ThinkHomeRuntime:
     matches = [rt for rt in runtimes if tid_up in rt.terminals or tid_up == rt.coord_id.upper()]
     if len(matches) == 1:
         return matches[0]
-    if len(runtimes) == 1:
+    if not strict and len(runtimes) == 1:
         return runtimes[0]
     raise HomeAssistantError("无法唯一确定终端所属的网关，未发送指令。")
 
@@ -169,15 +210,16 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
         rt = _resolve_runtime_for_tid(hass, tid)
         if not rt.write_allowed:
             raise HomeAssistantError("当前处于全局只读模式，禁止下发原始写指令。")
+        family = _byte(d["family"])
+        if family in (FAM_PANEL_BIND, FAM_PANEL_BIND_EXT):
+            raise HomeAssistantError("禁止透传面板绑定，请使用面板按键服务。")
+        sel, d18 = _byte(d.get("sel", 0x10)), _byte(d.get("d18", 0))
+        if (family, sel, d18) == (FAM_PANEL_SYNC, 0x0F, PANEL_OP_CLIMATE_BIND):
+            raise HomeAssistantError("温控映射必须通过绑定服务修改。")
         await rt.client.async_send_raw(
-            tid,
-            int(d["family"]),
-            int(d.get("route", 1)),
-            sel=int(d.get("sel", 0x10)),
-            d18=int(d.get("d18", 0)),
-            d19=int(d.get("d19", 0)),
-            d20=int(d.get("d20", 0)),
-            d21=int(d.get("d21", 0)),
+            tid, family, _byte(d.get("route", 1)), sel=sel,
+            d18=d18, d19=_byte(d.get("d19", 0)),
+            d20=_byte(d.get("d20", 0)), d21=_byte(d.get("d21", 0)),
         )
 
     async def _handle_trigger_scene(call: Any) -> None:
@@ -275,14 +317,12 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
                 )
 
     def _parse_enum(raw: Any, name_map: dict[str, int], valid_map: dict[int, Any], label: str) -> int:
-        if isinstance(raw, int):
+        if type(raw) is int:
             val = raw
         elif isinstance(raw, str):
             s = raw.strip()
-            if s.lower().startswith("0x"):
-                val = int(s, 16)
-            elif s.isdigit():
-                val = int(s)
+            if s.lower().startswith("0x") or s.isdecimal():
+                val = _byte(s)
             else:
                 val = name_map.get(s.lower(), name_map.get(s, -1))
         else:
@@ -316,10 +356,9 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
     async def _handle_bind_panel_key(call: Any) -> None:
         d = call.data
         panel_tid = _service_tid(d["panel_tid"])
-        rt = _resolve_runtime_for_tid(hass, panel_tid)
-        if not rt.write_allowed:
-            raise HomeAssistantError("当前处于全局只读模式，禁止修改面板按键绑定。")
-        key_num = int(d["key_num"])
+        rt = _resolve_runtime_for_tid(hass, panel_tid, strict=True)
+        authorize = await _panel_service_auth(hass, call, rt)
+        key_num = _byte(d["key_num"])
         target_type = _parse_enum(
             d.get("target_type", "switch"),
             NAME_TO_PANEL_TARGET_TYPE,
@@ -338,52 +377,54 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
             PANEL_CURTAIN_ACTION_MAP,
             "curtain_action",
         )
+        target_tid = _service_tid(d["target_tid"]) if d.get("target_tid") not in (None, "") else ""
+        if target_tid and _resolve_runtime_for_tid(hass, target_tid, strict=True) is not rt:
+            raise HomeAssistantError("目标终端不属于本条目。")
         raw_gch = d.get("global_ch")
         try:
             _check_ack(await rt.client.async_bind_panel_key(
                 panel_tid,
                 key_num,
                 target_type,
-                target_tid=_target_tid(rt, d["target_tid"]) if d.get("target_tid") not in (None, "") else "",
-                channel=int(d.get("channel", 1)),
-                global_ch=int(raw_gch) if raw_gch is not None and str(raw_gch) != "" else None,
-                route=int(d.get("route", 1)),
+                target_tid=target_tid,
+                channel=_byte(d.get("channel", 1)),
+                global_ch=_byte(raw_gch) if raw_gch is not None and str(raw_gch) != "" else None,
+                route=_byte(d.get("route", 1)),
                 curtain_action=curtain_action,
-                scene_id=int(d.get("scene_id", 1)),
+                scene_id=_byte(d.get("scene_id", 1)),
                 gesture=gesture,
-                label=str(d.get("label") or ""),
+                label=str(d.get("label") or ""), authorize=authorize,
                 wait_ack=_boolean(d.get("wait_ack", True)),
             ))
-        except ValueError as err:
+        except (ValueError, OSError) as err:
             raise HomeAssistantError(str(err)) from err
-        await rt.async_save_panel_bindings()
 
     async def _handle_unbind_panel_key(call: Any) -> None:
         d = call.data
         panel_tid = _service_tid(d["panel_tid"])
-        rt = _resolve_runtime_for_tid(hass, panel_tid)
-        if not rt.write_allowed:
-            raise HomeAssistantError("当前处于全局只读模式，禁止解绑面板按键。")
+        rt = _resolve_runtime_for_tid(hass, panel_tid, strict=True)
+        authorize = await _panel_service_auth(hass, call, rt)
         gesture = _parse_enum(
             d.get("gesture", PANEL_GESTURE_SINGLE),
             NAME_TO_PANEL_GESTURE,
             PANEL_GESTURE_MAP,
             "gesture",
         )
-        _check_ack(await rt.client.async_unbind_panel_key(
-            panel_tid,
-            int(d["key_num"]),
-            gesture=gesture,
-            wait_ack=_boolean(d.get("wait_ack", True)),
-        ))
-        await rt.async_save_panel_bindings()
+        try:
+            _check_ack(await rt.client.async_unbind_panel_key(
+                panel_tid, _byte(d["key_num"]), gesture=gesture,
+                wait_ack=_boolean(d.get("wait_ack", True)), authorize=authorize,
+            ))
+        except (ValueError, OSError) as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _handle_start_panel_key_learning(call: Any) -> None:
         d = call.data
         target_tid = _service_tid(d["target_tid"]) if d.get("target_tid") not in (None, "") else ""
         rt = _resolve_runtime_for_coord(d.get("coord_id"), target_tid or None)
-        if not rt.write_allowed:
-            raise HomeAssistantError("当前处于全局只读模式，禁止进入按键学习模式。")
+        if target_tid and _resolve_runtime_for_tid(hass, target_tid, strict=True) is not rt:
+            raise HomeAssistantError("目标终端不属于本条目。")
+        authorize = await _panel_service_auth(hass, call, rt)
         target_type = _parse_enum(
             d.get("target_type", "switch"),
             NAME_TO_PANEL_TARGET_TYPE,
@@ -400,21 +441,25 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
             await rt.client.async_start_panel_key_learning(
                 target_type,
                 target_tid=target_tid,
-                channel=int(d.get("channel", 1)),
-                route=int(d.get("route", 1)),
+                channel=_byte(d.get("channel", 1)),
+                route=_byte(d.get("route", 1)),
                 curtain_action=curtain_action,
-                scene_id=int(d.get("scene_id", 1)),
-                label=str(d.get("label") or ""),
+                scene_id=_byte(d.get("scene_id", 1)),
+                label=str(d.get("label") or ""), authorize=authorize,
             )
-        except (ValueError, ConnectionError) as err:
+        except (ValueError, OSError) as err:
             raise HomeAssistantError(str(err)) from err
 
     async def _handle_cancel_panel_key_learning(call: Any) -> None:
         d = call.data
         rt = _resolve_runtime_for_coord(d.get("coord_id"))
-        if not rt.write_allowed:
-            raise HomeAssistantError("当前处于全局只读模式，禁止操作按键学习模式。")
-        _check_ack(await rt.client.async_cancel_panel_key_learning(wait_ack=_boolean(d.get("wait_ack", True))))
+        authorize = await _panel_service_auth(hass, call, rt)
+        try:
+            _check_ack(await rt.client.async_cancel_panel_key_learning(
+                wait_ack=_boolean(d.get("wait_ack", True)), authorize=authorize,
+            ))
+        except (ValueError, OSError) as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def _handle_set_panel_key_led(call: Any) -> None:
         d = call.data
@@ -451,7 +496,7 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
                 bind=_boolean(d.get("bind", True)),
                 wait_ack=_boolean(d.get("wait_ack", True)),
             ))
-        except ValueError as err:
+        except (OSError, ValueError) as err:
             raise HomeAssistantError(str(err)) from err
 
     def _parse_code(raw: Any, default: int = 0) -> int:
@@ -464,6 +509,14 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
             return int(text, 16 if text.startswith("0X") else 10)
         except ValueError as err:
             raise HomeAssistantError(f"需要整数或 0x 前缀的十六进制值：{raw!r}") from err
+
+    def _byte(raw: Any) -> int:
+        if raw is None or raw == "" or isinstance(raw, bool):
+            raise HomeAssistantError("需要 0..255 之间的整数。")
+        value = _parse_code(raw)
+        if not 0 <= value <= 255:
+            raise HomeAssistantError("需要 0..255 之间的整数。")
+        return value
 
     def _required_value(d: dict[str, Any]) -> int:
         if d.get("value") in (None, ""):
@@ -821,6 +874,11 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
     async def _handle_set_wall_switch(call: Any) -> None:
         d = call.data
         tid, rt = _write_rt(d, action="设置墙壁开关")
+        layout = str(d.get("layout", "write")).strip().lower()
+        authorize = None
+        if layout != "status":
+            _resolve_runtime_for_tid(hass, tid, strict=True)
+            authorize = await _panel_service_auth(hass, call, rt)
         try:
             await rt.client.async_set_wall_switch(
                 tid,
@@ -830,7 +888,7 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
                 device_key=_parse_code(d.get("device_key")),
                 switch_num=_parse_code(d.get("switch_num")),
                 switch_act=_parse_code(d.get("switch_act")),
-                layout=str(d.get("layout", "write")),
+                layout=layout, authorize=authorize,
                 panel_id=str(d.get("panel_id") or ""),
                 panel_num=_parse_code(d.get("panel_num")),
             )
@@ -872,8 +930,6 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
             ))
         except (OSError, ValueError, ConnectionError, TimeoutError) as err:
             raise HomeAssistantError(f"绑定 KSwitch 面板失败：{err}") from err
-        if not write_panel:
-            await rt.async_save_panel_bindings()
 
     async def _handle_unbind_kswitch_target(call: Any) -> None:
         d = call.data
@@ -892,8 +948,6 @@ def _ensure_services_registered(hass: HomeAssistant) -> None:
             ))
         except (OSError, ValueError, ConnectionError, TimeoutError) as err:
             raise HomeAssistantError(f"解绑 KSwitch 面板失败：{err}") from err
-        if not write_panel:
-            await rt.async_save_panel_bindings()
 
     async def _handle_upload_local_pattern(call: Any) -> None:
         d = call.data
@@ -975,7 +1029,129 @@ def gateway_entry_title(host: str, coord_id: str, *, legacy: bool = False) -> st
     return f"{name} ({host}{suffix})"
 
 
+_DISCOVERY_KEY = f"{DOMAIN}_discovery"
+_TRANSITIONS = f"{DOMAIN}_transitioning"
+_PANEL_FRONTEND = f"{DOMAIN}_panel_frontend"
+
+
+async def _async_register_panel_frontend(hass: HomeAssistant, _component: str) -> None:
+    """Expose only the shortcut module, never the integration directory."""
+    path = Path(__file__).with_name("panel_settings.js")
+    url = f"/{DOMAIN}/{path.name}"
+    try:
+        from homeassistant.components.frontend import add_extra_js_url
+
+        data = await hass.async_add_executor_job(path.read_bytes)
+        if hasattr(hass.http, "async_register_static_paths"):
+            from homeassistant.components.http import StaticPathConfig
+
+            await hass.http.async_register_static_paths([StaticPathConfig(url, str(path), False)])
+        else:  # Core 2024.1
+            hass.http.register_static_path(url, str(path), cache_headers=False)
+        add_extra_js_url(hass, f"{url}?v={sha256(data).hexdigest()[:16]}")
+    except Exception:
+        _LOGGER.warning("Panel shortcut unavailable. Use Configure → Panel keys", exc_info=True)
+
+
+def _setup_panel_frontend(hass: HomeAssistant) -> None:
+    """The route and frontend URL live for the lifetime of this HA instance."""
+    if _PANEL_FRONTEND in hass.data:
+        return
+    try:
+        from homeassistant.setup import async_when_setup
+    except ImportError:  # Lightweight offline environments without the setup module
+        return
+    try:
+        async_when_setup(hass, "frontend", _async_register_panel_frontend)
+    except Exception:
+        _LOGGER.warning("Could not schedule the optional panel shortcut", exc_info=True)
+    else:
+        hass.data[_PANEL_FRONTEND] = True
+
+
+def _occupied(hass, host, port):
+    return any(isinstance(rt, ThinkHomeRuntime) and rt.client.state.connected
+               and (rt.client.host, rt.client.port) == (host, port)
+               for rt in hass.data.get(DOMAIN, {}).values())
+
+
+def gateway_discovery(hass: HomeAssistant) -> GatewayDiscovery:
+    if (service := hass.data.get(_DISCOVERY_KEY)) is None:
+        service = GatewayDiscovery(busy=lambda host, port: _occupied(hass, host, port))
+        hass.data[_DISCOVERY_KEY] = service
+
+        @callback
+        def stop(_event):
+            service.stop()
+
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop)
+    return service
+
+
+async def new_search(hass: HomeAssistant, port: int = DEFAULT_PORT, prefix=None) -> GatewaySearch:
+    """Keep automatic discovery on enabled home LANs, even on multihomed HA hosts."""
+    from homeassistant.components.network import async_get_adapters
+
+    local, networks = set(), set()
+    lans = (IPv4Network("10.0.0.0/8"), IPv4Network("172.16.0.0/12"), IPv4Network("192.168.0.0/16"))
+    for adapter in await async_get_adapters(hass):
+        for address in adapter["ipv4"]:
+            ip = IPv4Address(address["address"])
+            local.add(str(ip))
+            if not adapter["enabled"] or not any(ip in lan for lan in lans):
+                continue
+            if prefix and subnet_prefix_from_ip(str(ip)) != prefix:
+                continue
+            length = max(24, int(address["network_prefix"]))
+            if length < 31:
+                networks.add(IPv4Network((ip, length), strict=False))
+    return GatewaySearch(gateway_discovery(hass), networks, port, local=local)
+
+
+def commit_endpoint(hass, entry, runtime, old, gw, *, repair=False) -> bool:
+    """One synchronous compare-and-update for DHCP and explicit offline repair."""
+    coord = str(entry.data.get(CONF_COORD_ID, "")).upper()
+    service = hass.data.get(_DISCOVERY_KEY)
+    if (entry.entry_id in hass.data.get(_TRANSITIONS, ())
+            or hass.config_entries.async_get_entry(entry.entry_id) is not entry
+            or hass.data.get(DOMAIN, {}).get(entry.entry_id) is not runtime
+            or (entry.data[CONF_HOST], entry.data.get(CONF_PORT, DEFAULT_PORT)) != old
+            or not coord or not gw.matches(coord, gw.port if repair else old[1])
+            or (service and service.stopped) or _occupied(hass, gw.host, gw.port)):
+        return False
+    if runtime is None:
+        if not repair:
+            return False
+    elif (runtime.client.state.connected or runtime.coord_id != coord
+          or (runtime.client.host, runtime.client.port) != old):
+        return False
+    if old == (gw.host, gw.port):
+        return True
+    title = entry.title
+    if title == gateway_entry_title(old[0], coord):
+        title = gateway_entry_title(gw.host, coord)
+    data = {**entry.data, CONF_HOST: gw.host, CONF_PORT: gw.port}
+    try:
+        if not hass.config_entries.async_update_entry(entry, data=data, title=title):
+            return False
+    except Exception:
+        _LOGGER.warning("Gateway address update failed")
+        return False
+    if runtime:
+        runtime.client.accept_endpoint(gw.host, gw.port)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    pending = hass.data.setdefault(_TRANSITIONS, set())
+    pending.add(entry.entry_id)
+    try:
+        return await _setup_entry(hass, entry)
+    finally:
+        pending.discard(entry.entry_id)
+
+
+async def _setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up ThinkHome Local with live dynamic device discovery from P9S."""
     host: str = entry.data[CONF_HOST]
     port: int = int(entry.data.get(CONF_PORT, DEFAULT_PORT))
@@ -985,50 +1161,64 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if entry.title == gateway_entry_title(host, coord_id, legacy=True):
         hass.config_entries.async_update_entry(entry, title=gateway_entry_title(host, coord_id))
 
-    def _on_host_changed(new_host: str) -> None:
-        old_host = entry.data[CONF_HOST]
-        if old_host != new_host:
-            _LOGGER.info(
-                "Persisting updated DHCP IP for ThinkHome P9S (%s): %s -> %s",
-                coord_id,
-                old_host,
-                new_host,
-            )
-            hass.config_entries.async_update_entry(
-                entry,
-                data={**entry.data, CONF_HOST: new_host},
-                title=(
-                    gateway_entry_title(new_host, coord_id)
-                    if entry.title == gateway_entry_title(old_host, coord_id)
-                    else entry.title
-                ),
-            )
+    def _on_host_changed(old, gw):
+        return commit_endpoint(hass, entry, runtime, old, gw)
+
+    async def _rediscover(expected, prefix, port):
+        search = await new_search(hass, port, prefix)
+        try:
+            await search.scan(interval=8)
+            if not search.complete:
+                return None
+            return next((g for g in search.results() if g.coord_id == expected), None)
+        finally:
+            search.close()
+
+    def _current_panel_entry() -> bool:
+        # A late press must not be attributed to a replaced entry or gateway.
+        return bool(
+            entry.entry_id not in hass.data.get(_TRANSITIONS, ())
+            and hass.config_entries.async_get_entry(entry.entry_id) is entry
+            and hass.data.get(DOMAIN, {}).get(entry.entry_id) is runtime
+            and runtime.client is client and client.state.connected and client.state.ready
+            and coord_id and str(entry.data.get(CONF_COORD_ID) or "").upper() == coord_id
+            and runtime.coord_id == client.state.coord_id == coord_id
+            and client.expected_coord_id in (None, coord_id)
+        )
 
     client = P9SClient(
         host=host,
         port=port,
         expected_coord_id=coord_id or None,
         on_host_changed=_on_host_changed,
+        rediscover_fn=_rediscover,
+        endpoint_busy=lambda host, port: _occupied(hass, host, port),
         learned_short_heartbeat=bool(coord_id and entry.data.get(CONF_SHORT_ACK_COORD) == coord_id),
-        control_allowed=lambda: not entry.options.get(CONF_READ_ONLY, False),
+        early_ack_enabled=lambda: entry.options.get(CONF_EARLY_ACK, False) is True,
+        control_allowed=lambda: not runtime.unloading and not entry.options.get(CONF_READ_ONLY, False),
         owns_terminal=lambda tid: _owns_terminal(hass, client, tid),
+        owns_gateway=lambda: _current_panel_entry() and not runtime.unloading and sum(
+            isinstance(rt, ThinkHomeRuntime) and rt.coord_id == coord_id
+            for rt in hass.data[DOMAIN].values()
+        ) == 1,
         local_now=dt_util.now,
     )
     if coord_id:
         client.state.coord_id = coord_id
 
     bindings_store = None
-    if Store is not None:
-        bindings_store = Store(
-            hass,
-            STORAGE_VERSION_BINDINGS,
-            f"{STORAGE_KEY_BINDINGS}.{entry.entry_id}",
+    if Store is not None and coord_id:
+        backend = Store(
+            hass, STORAGE_VERSION_BINDINGS, f"{STORAGE_KEY_BINDINGS}.{entry.entry_id}",
+            private=True, atomic_writes=True,
         )
+        bindings_store = PanelStore(backend, client.state, entry_id=entry.entry_id, coord_id=coord_id)
         try:
-            saved_bindings = await bindings_store.async_load()
-            client.state.load_panel_bindings(saved_bindings)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Failed loading ThinkHome panel bindings: %s", err)
+            await client.async_attach_panel_store(
+                bindings_store, entry_id=entry.entry_id, coord_id=coord_id,
+            )
+        except OSError:
+            _LOGGER.warning("ThinkHome panel storage unavailable. Binding writes disabled")
 
     runtime = ThinkHomeRuntime(
         client=client,
@@ -1064,6 +1254,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 # Let an explicit HA automation choose the meter and statistical period.
                 hass.bus.async_fire(EVENT_ENERGY_QUERY, {**payload, "key_num": ev["key"]})
         elif ev_type == "panel_button_press":
+            if not _current_panel_entry():
+                return
             hass.bus.async_fire(
                 EVENT_PANEL_BUTTON_PRESS,
                 {
@@ -1073,10 +1265,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "key_num": ev.get("key_num"),
                     "gesture": ev.get("gesture"),
                     "gesture_name": ev.get("gesture_name"),
+                    "gesture_semantic": ev.get("gesture_semantic"),
                 },
             )
-        elif ev_type in ("panel_key_bind", "panel_climate_bind") and bindings_store is not None:
-            hass.async_create_task(runtime.async_save_panel_bindings())
 
     async def _on_hass_stop(_event: Event) -> None:
         await client.stop()
@@ -1094,8 +1285,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await client.start()
         entry.async_on_unload(listeners.close)
     except (Exception, asyncio.CancelledError):
-        if entries.get(entry.entry_id) is runtime:
-            del entries[entry.entry_id]
+        _remove_runtime(entries, entry.entry_id, runtime)
         try:
             listeners.close()
         except Exception:
@@ -1111,6 +1301,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception:
                 _LOGGER.exception("Failed rolling back ThinkHome platforms")
         raise
+    _setup_panel_frontend(hass)
     return True
 
 
@@ -1132,13 +1323,38 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     runtime.client._notify()  # noqa: SLF001
 
 
+def _remove_runtime(entries: dict[str, Any], entry_id: str, runtime: ThinkHomeRuntime) -> None:
+    if entries.get(entry_id) is not runtime:
+        return
+    # Check silent peers while the departing gateway and all its terminals are still visible.
+    for peer in entries.values():
+        if isinstance(peer, ThinkHomeRuntime) and peer is not runtime:
+            peer.client._keys.revalidate_gateway_key_reports()  # noqa: SLF001
+    del entries[entry_id]
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a ThinkHome P9S config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    runtime: ThinkHomeRuntime | None = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    pending = hass.data.setdefault(_TRANSITIONS, set())
+    pending.add(entry.entry_id)
+    entries = hass.data.get(DOMAIN, {})
+    runtime = entries.get(entry.entry_id)
+    platforms_unloaded = False
     if runtime is not None:
-        await runtime.client.stop()
-    return unload_ok
+        runtime.unloading = True
+    try:
+        platforms_unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        if not platforms_unloaded:
+            return False
+        if runtime is not None:
+            # Claimed confirmations still need the original owner during readback.
+            await runtime.client.stop()
+            _remove_runtime(entries, entry.entry_id, runtime)
+        return True
+    finally:
+        if not platforms_unloaded and runtime is not None:
+            runtime.unloading = False
+        pending.discard(entry.entry_id)
 
 
 def get_runtime(hass: HomeAssistant, entry: ConfigEntry) -> ThinkHomeRuntime:

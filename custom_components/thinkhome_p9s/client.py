@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import logging
@@ -31,9 +31,6 @@ from .const import (
     HW_TYPE_P4DC,
     HW_TYPE_P9S,
     NAME_TO_PANEL_CLIMATE_TYPE,
-    PANEL_BIND_OP_BIND,
-    PANEL_BIND_OP_CANCEL_LEARN,
-    PANEL_BIND_OP_UNBIND,
     PANEL_BIND_SUB_LED,
     PANEL_CURTAIN_ACTION_OPEN,
     PANEL_GESTURE_SINGLE,
@@ -41,10 +38,6 @@ from .const import (
     PANEL_OP_BG_COLOR,
     PANEL_OP_NIGHT_MODE,
     PANEL_OP_SHOW_ITEM,
-    PANEL_TARGET_CURTAIN,
-    PANEL_TARGET_HA_EVENT,
-    PANEL_TARGET_LOCAL_SCENE,
-    PANEL_TARGET_SWITCH,
 )
 from .discovery import (
     ConnectionFactory,
@@ -54,6 +47,8 @@ from .discovery import (
     async_probe_p9s,
     subnet_prefix_from_ip,
 )
+from .panel_store import MappingRejected
+from .panel_transactions import Authorize, PanelTransactions
 from .protocol import (
     AC_OP_FAN,
     AC_OP_MODE,
@@ -85,7 +80,6 @@ from .protocol import (
     MUS_OP_REMOTE,
     MUS_OP_TREBLE,
     P9SStateStore,
-    PanelKeyBinding,
     RGBW_OP_BRIGHTNESS,
     RGBW_OP_MODE,
     RGBW_OP_RGB,
@@ -116,11 +110,7 @@ from .protocol import (
     build_cmd10_music,
     build_cmd10_music_tcon,
     build_cmd10_panel_color,
-    build_cmd10_panel_key_bind,
-    build_cmd10_panel_key_learn_cancel,
-    build_cmd10_panel_key_learn_start,
     build_cmd10_panel_key_led,
-    build_cmd10_panel_key_unbind,
     build_cmd10_panel_night_mode,
     build_cmd10_panel_show_item,
     build_cmd10_power_detection_cfg,
@@ -146,7 +136,7 @@ _LOGGER = logging.getLogger(__name__)
 
 StateCallback = Callable[[], None]
 EventCallback = Callable[[dict], None]
-HostChangedCallback = Callable[[str], None]
+HostChangedCallback = Callable[[tuple[str, int], DiscoveredGateway], bool]
 RediscoverFn = Callable[[str, str | None, int], Awaitable[DiscoveredGateway | None]]
 
 __all__ = ["P9SClient", "StateCallback", "EventCallback", "HostChangedCallback", "async_probe_p9s"]
@@ -176,6 +166,34 @@ class _HeartbeatSession:
     last_clock: float | None = None
     max_write_ms: float = 0.0
     outcome: str = "connected"
+    challenge_reply: float | None = None
+    login_tx: float | None = None
+    discovery_first_tx: float | None = None
+    discovery_second_tx: float | None = None
+    first_rx_after_login: float | None = None
+    control_or_refresh: bool = False
+
+    def early_disconnect(self, ended: float) -> bool:
+        """Match a reset after one heartbeat or a read timeout after two."""
+        if (self.mode != "normal" or self.ready is None or self.ignored
+                or self.control_or_refresh or self.last_clock is not None
+                or self.short_writes or self.cmd06_writes
+                or self.normal_writes != self.received or self.first_beat is None
+                or self.last_beat is None or self.last_rx != self.last_beat
+                or not 15 <= self.first_beat - self.ready <= 25
+                or self.max_write_ms > 100):
+            return False
+        silence = ended - self.last_beat
+        if self.received == 1:
+            return (self.outcome == "ConnectionResetError"
+                    and self.first_beat == self.last_beat and 8 <= silence <= 40)
+        return (
+            self.received == 2 and self.outcome == "read_timeout"
+            and 15 <= self.last_beat - self.first_beat <= 25
+            and self.closed_discovery is not None
+            and self.last_beat <= self.closed_discovery <= ended
+            and 45 <= silence <= 55
+        )
 
     def third_beat_timeout(self) -> bool:
         """Match the observed 20s, 40s, ~65s pattern followed by silence."""
@@ -218,6 +236,13 @@ class _HeartbeatSession:
             "cmd06_writes": self.cmd06_writes,
             "cmd06_format": "ebrain_8byte",
             "last_ac_status_s": offset(self.last_ac_status),
+            "challenge_reply_s": offset(self.challenge_reply),
+            "login_tx_s": offset(self.login_tx),
+            "discovery_first_tx_s": offset(self.discovery_first_tx),
+            "discovery_second_tx_s": offset(self.discovery_second_tx),
+            "first_rx_after_login_s": offset(self.first_rx_after_login),
+            "control_or_refresh": self.control_or_refresh,
+            "first_heartbeat_s": offset(self.first_beat),
             "last_heartbeat_s": offset(self.last_beat),
             "last_rx_s": offset(self.last_rx),
             "discovery_closed_s": offset(self.closed_discovery),
@@ -246,6 +271,7 @@ class P9SClient:
         expected_coord_id: str | None = None,
         subnet_prefix: str | None = None,
         on_host_changed: HostChangedCallback | None = None,
+        endpoint_busy: Callable[[str, int], bool] | None = None,
         read_timeout: float = 48.0,
         reconnect_delays: tuple[float, ...] = (3.0, 3.0, 5.0, 10.0),
         post_login_wait: float = 0.45,
@@ -254,8 +280,10 @@ class P9SClient:
         rediscover_after_failures: int = 4,
         rediscover_cooldown: float = 60.0,
         learned_short_heartbeat: bool = False,
+        early_ack_enabled: Callable[[], bool] | None = None,
         control_allowed: Callable[[], bool] | None = None,
         owns_terminal: Callable[[str], bool] | None = None,
+        owns_gateway: Callable[[], bool] | None = None,
         local_now: Callable[[], datetime] = datetime.now,
         connection_factory: ConnectionFactory = _default_open_connection,
         rediscover_fn: RediscoverFn | None = None,
@@ -266,6 +294,8 @@ class P9SClient:
         self.expected_coord_id = expected_coord_id.upper() if expected_coord_id else None
         self.subnet_prefix = subnet_prefix or subnet_prefix_from_ip(host)
         self._on_host_changed = on_host_changed
+        self._endpoint_busy = endpoint_busy
+        self._endpoint_generation = 0
         self.read_timeout = read_timeout
         self.reconnect_delays = reconnect_delays
         self.post_login_wait = post_login_wait
@@ -276,16 +306,21 @@ class P9SClient:
         self._heartbeat_mode = "short" if learned_short_heartbeat else "normal"
         self._heartbeat_stalls = 0
         self._heartbeat_retry_after = 0.0
+        self._early_enabled = early_ack_enabled or (lambda: False)
+        self._early_count = 0
+        self._early_trial = False
         self._hb_session: _HeartbeatSession | None = None
         self._hb_history: deque[dict] = deque(maxlen=16)
         self._control_allowed = control_allowed
         self._owns_terminal = owns_terminal
+        self._owns_gateway = owns_gateway
         self._panel_reports: dict[int, int] = {}
         self._local_now = local_now
         self._connection_factory = connection_factory
         self._rediscover_fn = rediscover_fn
 
         self.state = P9SStateStore()
+        self._keys = PanelTransactions(self)
         self.ip_migration_count = 0
         self._callbacks: set[StateCallback] = set()
         self._event_callbacks: set[EventCallback] = set()
@@ -297,9 +332,11 @@ class P9SClient:
         self._reconnect_for_control = False
         self.control_reconnects = 0
         self._tx_lock = asyncio.Lock()
+        # True = confirmed and saved, False = no echo, None = echo but unverified save.
         self._mapping_pending: dict[
-            tuple[str, int, int], tuple[KSwitchBinding, bool, asyncio.Future[bool]]
+            tuple[str, int, int], tuple[KSwitchBinding, bool, asyncio.Future[bool | None]]
         ] = {}
+        self._mapping_saves: dict[tuple[str, int, int], asyncio.Task[None]] = {}
         # One staging buffer per gateway, shared by every local scene number.
         self._pattern_lock = asyncio.Lock()
         self._pattern_ack: tuple[str, int, int, int, asyncio.Future[bool]] | None = None
@@ -327,6 +364,9 @@ class P9SClient:
         return {
             "short_heartbeat": self._heartbeat_mode in ("trial", "short"),
             "mode": self._heartbeat_mode,
+            "early_ack_enabled": self._early_enabled(),
+            "early_disconnects": self._early_count,
+            "early_ack_active": self._early_trial,
             "consecutive_stalls": self._heartbeat_stalls,
             "cooldown_s": round(max(0.0, self._heartbeat_retry_after - monotonic()), 1),
             "current": self._hb_session.snapshot() if self._hb_session else None,
@@ -336,15 +376,28 @@ class P9SClient:
     def _set_heartbeat_mode(self, mode: str) -> None:
         previous = self._heartbeat_mode
         self._heartbeat_mode = mode
+        self._early_count = 0
+        if mode not in ("cmd06_trial", "cmd06"):
+            self._early_trial = False
         self._heartbeat_stalls = 0
-        _LOGGER.info("P9S heartbeat reply host=%s: %s -> %s", self.host, previous, mode)
+        _LOGGER.info("P9S heartbeat reply %s -> %s", previous, mode)
         if (previous == "short") != (mode == "short"):
             self._emit_event({"type": "heartbeat_preference", "short": mode == "short"})
 
     def _finish_heartbeat_session(self, session: _HeartbeatSession) -> None:
         """Change wire format only on a natural reconnect, never send a probe."""
         if self._heartbeat_mode == "normal":
-            if monotonic() < self._heartbeat_retry_after or not session.third_beat_timeout():
+            now = monotonic()
+            if (self._early_enabled() and now >= self._heartbeat_retry_after
+                    and session.early_disconnect(now)):
+                self._heartbeat_stalls = 0
+                self._early_count += 1
+                if self._early_count >= 4:
+                    self._early_trial = True
+                    self._set_heartbeat_mode("cmd06_trial")
+                return
+            self._early_count = 0
+            if now < self._heartbeat_retry_after or not session.third_beat_timeout():
                 self._heartbeat_stalls = 0
                 return
             self._heartbeat_stalls += 1
@@ -352,11 +405,15 @@ class P9SClient:
                 self._set_heartbeat_mode("trial")
             return
 
-        # Planned closes and sessions without an ACK attempt tell us nothing.
-        if not session.received or session.outcome in ("rescan", "stopped", "control_reconnect"):
+        if self._early_trial and not self._early_enabled():
+            self._set_heartbeat_mode("normal")
             return
-        # Only try the other ACK opcode after the short frame reproduced the
-        # exact same silence. Never replay login: it clears terminal presence.
+        if session.outcome in ("rescan", "stopped", "control_reconnect"):
+            return
+        # Only the opt-in early trial backs off on a natural zero-beat failure.
+        if not session.received and not self._early_trial:
+            return
+        # The original three-beat path must reproduce the stall with short 16 first.
         if self._heartbeat_mode == "trial" and session.mode == "trial" and session.third_beat_timeout():
             self._set_heartbeat_mode("cmd06_trial")
             return
@@ -407,6 +464,7 @@ class P9SClient:
     async def stop(self) -> None:
         """Gracefully stop background task and close socket."""
         self._stop_event.set()
+        self._keys.disconnect()
         self._reconnect_for_control = False
         self._cancel_pending_acks(ConnectionError("P9S client stopped"))
         if self._writer is not None:
@@ -421,6 +479,9 @@ class P9SClient:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        if self._mapping_saves:
+            await asyncio.gather(*self._mapping_saves.values(), return_exceptions=True)
+        await self._keys.flush()
         self.state.connected = False
         self.state.ready = False
         self._ready_event.clear()
@@ -506,7 +567,7 @@ class P9SClient:
             self._ready_event.clear()
             self._reconnect_for_control = True
             self.control_reconnects += 1
-            _LOGGER.warning("P9S %s no heartbeat or status for %.1fs, reconnecting before control", self.host, age)
+            _LOGGER.warning("P9S no heartbeat or status for %.1fs, reconnecting before control", age)
             writer.close()
         if (self._task is None or self._task.done() or self._stop_event.is_set()
                 or self._task is asyncio.current_task()):
@@ -529,32 +590,48 @@ class P9SClient:
     async def _send_raw(
         self, raw: bytes, *, manual_refresh: bool = False,
         before_write: Callable[[], None] | None = None,
+        authorize: Authorize | None = None,
+        drain_timeout: float | None = None,
     ) -> None:
         writer = self._writer
         async with self._tx_lock:
+            if authorize is not None and await authorize() is not True:
+                raise ValueError("管理员权限已失效")
             if writer is None or writer is not self._writer or writer.is_closing():
                 raise ConnectionError("P9S TCP connection is not open")
             # Options and gateway identity can change while waiting for a reconnect or the lock.
             # Normal discovery also uses 0A and must still work in read-only mode.
             if raw[4] == 0x10 and not self.state.ready:
                 raise ConnectionError("网关会话已失效，未发送控制指令")
-            if raw[4] in (0x08, 0x10) or manual_refresh:
+            control_or_refresh = raw[4] in (0x08, 0x10) or manual_refresh
+            if control_or_refresh:
                 if self._control_allowed and not self._control_allowed():
                     raise ConnectionError("当前为全局只读模式，未发送控制指令")
                 if self.expected_coord_id and self.state.coord_id != self.expected_coord_id:
                     raise ConnectionError("网关身份不匹配，未发送控制指令")
             if _LOGGER.isEnabledFor(logging.DEBUG) and len(raw) >= 5 and raw[4] not in (0x06, 0x16):
-                _LOGGER.debug(
-                    "P9S TX cmd=0x%02X len_hi=0x%02X raw=%s",
-                    raw[4],
-                    raw[2],
-                    raw.hex().upper(),
-                )
+                _LOGGER.debug("P9S TX cmd=0x%02X bytes=%d", raw[4], len(raw))
             # Arm transactional ACKs only after acquiring the wire, before drain can yield.
             if before_write is not None:
                 before_write()
+            session = self._hb_session
             writer.write(raw)
-            await writer.drain()
+            if session:
+                # Local enqueue, not proof of delivery. Never retain payloads.
+                if control_or_refresh:
+                    session.control_or_refresh = True
+                if raw[4] == 0x05:
+                    session.login_tx = monotonic()
+                elif raw[4] == 0xFE and session.ready is None:
+                    if session.discovery_first_tx is None:
+                        session.discovery_first_tx = monotonic()
+                    elif session.discovery_second_tx is None:
+                        session.discovery_second_tx = monotonic()
+            if drain_timeout is None:
+                await writer.drain()
+            else:
+                # Bound backpressure even if an early ACK has stopped the ACK timer.
+                await asyncio.wait_for(writer.drain(), drain_timeout)
 
     async def async_set_switch(
         self,
@@ -617,12 +694,7 @@ class P9SClient:
             try:
                 return await asyncio.wait_for(fut, timeout=timeout)
             except asyncio.TimeoutError:
-                _LOGGER.debug(
-                    "CMD 0x10 (key=%s, val=%s) without immediate CMD 0x90 echo within %.1fs",
-                    ack_key,
-                    expected_val,
-                    timeout,
-                )
+                _LOGGER.debug("CMD 0x10 without immediate CMD 0x90 echo within %.1fs", timeout)
                 return False
         finally:
             if fut.done() and not fut.cancelled():
@@ -1267,6 +1339,7 @@ class P9SClient:
         write_panel: bool = True, wait_ack: bool = False, timeout: float = 3.0,
     ) -> bool:
         kind = self._bound_type(bound_type)
+        self._mapping_store()
         binding = self.state.kswitch_bindings.get((normalize_tid(panel_tid), panel_route, kind))
         if binding is None:
             raise ValueError("no matching KSwitch binding")
@@ -1280,12 +1353,40 @@ class P9SClient:
             self._owns_terminal(binding.panel_tid) and self._owns_terminal(binding.target_tid)
         )
 
-    def _commit_mapping(self, binding: KSwitchBinding, bind: bool) -> None:
-        if bind:
+    def _mapping_store(self):
+        store = self._keys.store
+        if store is None or self._keys.error:
+            raise OSError("温控映射存储不可用，已暂停操作。")
+        store.require_climate()
+        return store
+
+    def _check_mapping_control(self) -> None:
+        if self._stop_event.is_set() or (self._control_allowed and not self._control_allowed()):
+            raise MappingRejected("网关正在停止或处于只读模式")
+
+    def _save_mapping(self, binding: KSwitchBinding, bind: bool) -> asyncio.Task[None]:
+        """Reserve the slot until the verified image has been published."""
+        key = binding.key
+        if bind and not binding.relay_suspended:
             binding.updated_at = datetime.now().isoformat(timespec="seconds")
-            self.state.kswitch_bindings[binding.key] = binding
-        else:
-            self.state.kswitch_bindings.pop(binding.key, None)
+
+        async def validate() -> None:
+            if not self._owns_mapping(binding):
+                raise MappingRejected("绑定终端的网关归属已变更")
+
+        async def save() -> None:
+            await self._mapping_store().save_climate(binding, bind=bind, revalidate=validate)
+
+        task = asyncio.create_task(save())
+        self._mapping_saves[key] = task
+
+        def release(done) -> None:
+            del self._mapping_saves[key]
+            if not done.cancelled() and done.exception() is None:
+                self._notify()
+
+        task.add_done_callback(release)
+        return task
 
     async def _set_panel_mapping(
         self, panel: str, route: int, kind: int, target: str, zone: int, *,
@@ -1293,9 +1394,11 @@ class P9SClient:
         write_panel: bool = True, timeout: float = 3.0,
     ) -> bool:
         """All A0 entry points share one in-flight operation per panel slot."""
+        self._check_mapping_control()
+        store = self._mapping_store()
         binding = KSwitchBinding(panel, route, kind, target, zone)
         key = binding.key
-        if key in self._mapping_pending:
+        if key in self._mapping_pending or key in self._mapping_saves:
             raise ValueError("该面板路由正在等待绑定确认")
         old = self.state.kswitch_bindings.get(key)
         if not bind and old and (old.target_tid, old.target_route) != (binding.target_tid, zone):
@@ -1303,10 +1406,11 @@ class P9SClient:
         # Legacy K8pro mapping alone must not turn on HA software relaying.
         if direct is None:
             direct = old.direct_connection if old else True
+        if type(direct) is not bool:
+            raise ValueError("直连标志必须是布尔值")
         binding.direct_connection = direct
         if not write_panel:
-            self._commit_mapping(binding, bind)
-            self._notify()
+            await self._save_mapping(binding, bind)
             return True
 
         frame = build_cmd10_kswitch_setting(
@@ -1318,9 +1422,12 @@ class P9SClient:
         pending = (binding, bind, result)
 
         def arm() -> None:
+            self._check_mapping_control()
+            self._mapping_store()
             if not self._owns_mapping(binding):
                 raise ValueError("绑定终端的网关归属已变更")
-            if key in self._mapping_pending or self.state.kswitch_bindings.get(key) is not old:
+            if (key in self._mapping_pending or key in self._mapping_saves
+                    or self.state.kswitch_bindings.get(key) is not old):
                 raise ValueError("面板绑定已变更，请重新确认目标")
             self._mapping_pending[key] = pending
 
@@ -1330,33 +1437,61 @@ class P9SClient:
                 if not result.done():
                     result.set_result(False)
 
+        # Keep the prior row for inspection, but make it inert across key
+        # settlements and restarts before the device can change its target.
         try:
-            await self._prepare_control(binding.panel_tid)
-            await self._send_raw(frame, before_write=arm)
+            if old is not None and not old.relay_suspended:
+                old = replace(old, relay_suspended=True)
+                await self._save_mapping(old, True)
+            else:
+                await store.check_climate()
+        except OSError as err:
+            raise OSError("温控映射存储校验失败，未发送面板绑定指令。") from err
+        self._check_mapping_control()
+        self._mapping_store()
+        await self._prepare_control(binding.panel_tid)
+        try:
+            await self._send_raw(frame, authorize=store.check_climate, before_write=arm)
             # A non-blocking caller returns after TX. State still requires an echo.
             timer = loop.call_later(timeout, expire)
             result.add_done_callback(lambda _: timer.cancel())
-            return await result if wait_ack else True
+            if not wait_ack:
+                return True
+            confirmed = await result
+            if confirmed is None:
+                raise OSError("设备已确认，温控映射存储结果未核实，请核对实际状态，勿重发。")
+            return confirmed
         except (Exception, asyncio.CancelledError):
             expire()
             raise
 
-    def _confirm_mapping(self, ev: dict) -> bool:
+    def _confirm_mapping(self, ev: dict) -> None:
         key = (ev["tid"], ev["route"], ev["climate_type"] - 1)
         pending = self._mapping_pending.get(key)
         if pending is None:
-            return False
+            return
         binding, bind, result = pending
         if (result.done() or ev["bound"] != bind or ev["target_tid"] != binding.target_tid
                 or ev["zone_route"] != binding.target_route):
-            return False
+            return
         del self._mapping_pending[key]
+
+        # Never wait for disk in the receive loop. The matching echo stops the
+        # wire timeout, but a waiting service succeeds only after readback.
+        def complete(done) -> None:
+            saved = done is not None and not done.cancelled() and done.exception() is None
+            if saved:
+                self._emit_event(ev)
+            else:
+                _LOGGER.warning("ThinkHome panel climate command confirmed, storage unverified. "
+                                "Verify the mapping before retrying")
+            if not result.done():
+                result.set_result(True if saved else None)
+
         if not self._owns_mapping(binding):
-            result.set_result(False)
-            return False
-        self._commit_mapping(binding, bind)
-        result.set_result(True)
-        return True
+            complete(None)
+            return
+        self._save_mapping(binding, bind).add_done_callback(complete)
 
     async def async_set_wall_switch(
         self,
@@ -1371,6 +1506,7 @@ class P9SClient:
         layout: str = "write",
         panel_id: str = "",
         panel_num: int = 0,
+        authorize: Authorize | None = None,
     ) -> bool:
         """Family 0x61 WallSwitchSet write/wireless/status/setting layouts."""
         tid_up = normalize_tid(tid)
@@ -1387,7 +1523,12 @@ class P9SClient:
             panel_id=panel_id,
             panel_num=panel_num,
         )
-        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+        if layout.strip().lower() == "status":
+            return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+        if layout.strip().lower() != "write" or panel_id or panel_num:
+            raise ValueError("不支持此墙壁开关写入布局")
+        return await self._keys.wall(
+            tid_up, set_cmd, category, device_num, device_key, switch_num, switch_act, authorize)
 
     async def async_set_curtain_legacy(
         self, tid: str, route: int, action: int, *, wait_ack: bool = False
@@ -1454,7 +1595,15 @@ class P9SClient:
         d20: int = 0,
         d21: int = 0,
     ) -> bool:
-        """Send an arbitrary 22-byte CMD 0x10 passthrough frame."""
+        """Raw control cannot impersonate a panel-key transaction."""
+        from .const import FAM_PANEL_BIND, FAM_PANEL_BIND_EXT, FAM_PANEL_SYNC, PANEL_OP_CLIMATE_BIND
+
+        if (family, sel, d18) == (FAM_PANEL_SYNC, 0x0F, PANEL_OP_CLIMATE_BIND):
+            raise ValueError("温控映射必须通过绑定服务修改")
+        if family in (FAM_PANEL_BIND, FAM_PANEL_BIND_EXT) or any(
+            type(v) is not int or not 0 <= v <= 255 for v in (family, route, sel, d18, d19, d20, d21)
+        ):
+            raise ValueError("原始命令不允许面板绑定族或越界参数")
         tid_up = normalize_tid(tid)
         frame = build_cmd10_raw(0, tid_up, sel, family, route, d18, d19, d20, d21)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
@@ -1703,13 +1852,35 @@ class P9SClient:
             self._notify()
         return True
 
-    async def _ensure_host_tid_bound(self) -> str:
-        """Resolve and CMD 0x0A-bind P9S slot-0 host_tid (required by fam=0x61 gateway-level ops)."""
-        await self._ensure_host_slot0_bound()
-        host_tid = self.state.host_tid
-        if not host_tid:
-            raise ConnectionError("P9S slot-0 host_tid (hw=0x0038) has not been discovered yet")
-        return host_tid.upper()
+    async def async_attach_panel_store(self, store, *, entry_id: str, coord_id: str) -> None:
+        await self._keys.attach(store, entry_id, coord_id)
+
+    def panel_snapshot(self) -> dict:
+        """Detached preview. No discovery, subscription or disk access."""
+        return self._keys.snapshot()
+
+    async def async_save_panel_evidence(self, evidence, *, revision, generation, authorize, direct_slot=None) -> dict:
+        return await self._keys.save_evidence(evidence, revision, generation, authorize, direct_slot)
+
+    async def async_recover_panel_slot(
+        self, slot: dict, target: dict, *, revision: int, generation: str,
+        capability_revision: str, proof: str, authorize: Authorize,
+    ) -> dict:
+        """Verify an isolated slot locally, without preparing device control."""
+        return await self._keys.recover_slot(
+            slot, target, revision=revision, generation=generation,
+            capability_revision=capability_revision, proof=proof, authorize=authorize,
+        )
+
+    async def async_apply_key(
+        self, intent: dict, *, authorize: Authorize, wait_ack: bool = True, timeout: float = 3.0,
+        spare_grant=None,
+    ) -> dict:
+        result = await self._keys.apply(intent, authorize, wait_ack, timeout, spare_grant=spare_grant)
+        return {"status": result["status"], "reason": result["reason"]}
+
+    async def async_retry_panel_save(self) -> None:
+        await self._keys.retry_save()
 
     async def async_bind_panel_key(
         self,
@@ -1727,69 +1898,12 @@ class P9SClient:
         label: str = "",
         wait_ack: bool = True,
         timeout: float = 3.0,
+        authorize: Authorize | None = None,
     ) -> bool:
-        """Directly bind a K8pro physical button (1..10) + gesture -> P9S flash 0x50000."""
-        panel_up = normalize_tid(panel_tid)
-        target_up = normalize_tid(target_tid) if target_tid else ""
-        arg1 = 0
-        arg2 = 0
-        resolved_ch = 0
-        if target_type == PANEL_TARGET_SWITCH:
-            if global_ch is not None:
-                arg1 = int(global_ch)
-            else:
-                if not target_up:
-                    raise ValueError("switch binding requires target_tid or global_ch")
-                gch = self.state.resolve_global_ch(target_up, channel)
-                if gch is None:
-                    raise ValueError(
-                        f"无法从终端 {target_up} (ch={channel}) 换算全局通道号，请确认目标设备已完成发现或直接提供 global_ch"
-                    )
-                arg1 = gch
-                resolved_ch = int(channel)
-            if not (1 <= arg1 <= 254):
-                raise ValueError(f"global_ch must be 1..254, got {arg1}")
-        elif target_type == PANEL_TARGET_CURTAIN:
-            arg1 = int(route)
-            arg2 = int(curtain_action)
-        elif target_type == PANEL_TARGET_HA_EVENT:
-            arg1 = 0
-            arg2 = 0
-        elif target_type == PANEL_TARGET_LOCAL_SCENE:
-            if not (1 <= int(scene_id) <= 64):
-                raise ValueError(f"local scene_id must be 1..64, got {scene_id}")
-            arg1 = int(scene_id)
-        else:
-            # Dimmer (0x40) / CCT (0x50): caller supplies global index in global_ch or channel + arg2 in route
-            arg1 = int(global_ch) if global_ch is not None else int(channel)
-            arg2 = int(route)
-
-        frame = build_cmd10_panel_key_bind(
-            0, panel_up, target_type, arg1, arg2, key_num, gesture
-        )
-        now_iso = datetime.now().isoformat(timespec="seconds")
-        self.state.panel_key_bindings[(panel_up, int(key_num), int(gesture))] = PanelKeyBinding(
-            panel_tid=panel_up,
-            key_num=int(key_num),
-            gesture=int(gesture),
-            target_type=int(target_type),
-            target_arg1=arg1,
-            target_arg2=arg2,
-            target_tid=target_up,
-            target_channel=resolved_ch if target_type == PANEL_TARGET_SWITCH else int(route),
-            label=label,
-            updated_at=now_iso,
-        )
-        self._notify()
-        expected_val = (int(target_type) << 16) | (arg1 << 8) | int(gesture)
-        return await self._send_cmd10_with_ack(
-            panel_up,
-            frame,
-            ack_key=("panel_key_bind", panel_up, int(key_num), PANEL_BIND_OP_BIND),
-            expected_val=expected_val,
-            wait_ack=wait_ack,
-            timeout=timeout,
-        )
+        target = self._keys.legacy_target(target_type, target_tid, channel, global_ch, label)
+        return await self._keys.legacy(
+            "bind", authorize, slot=self._keys.slot(normalize_tid(panel_tid), key_num, gesture),
+            target=target, wait_ack=wait_ack, timeout=timeout)
 
     async def async_unbind_panel_key(
         self,
@@ -1799,20 +1913,11 @@ class P9SClient:
         gesture: int = PANEL_GESTURE_SINGLE,
         wait_ack: bool = True,
         timeout: float = 3.0,
+        authorize: Authorize | None = None,
     ) -> bool:
-        """Clear a K8pro physical button (1..10) + gesture binding from P9S flash 0x50000."""
-        panel_up = normalize_tid(panel_tid)
-        frame = build_cmd10_panel_key_unbind(0, panel_up, key_num, gesture)
-        self.state.panel_key_bindings.pop((panel_up, int(key_num), int(gesture)), None)
-        self._notify()
-        return await self._send_cmd10_with_ack(
-            panel_up,
-            frame,
-            ack_key=("panel_key_bind", panel_up, int(key_num), PANEL_BIND_OP_UNBIND),
-            expected_val=int(gesture),
-            wait_ack=wait_ack,
-            timeout=timeout,
-        )
+        return await self._keys.legacy(
+            "unbind", authorize, slot=self._keys.slot(normalize_tid(panel_tid), key_num, gesture),
+            wait_ack=wait_ack, timeout=timeout)
 
     async def async_start_panel_key_learning(
         self,
@@ -1824,72 +1929,19 @@ class P9SClient:
         curtain_action: int = PANEL_CURTAIN_ACTION_OPEN,
         scene_id: int = 1,
         label: str = "",
+        authorize: Authorize | None = None,
     ) -> bool:
-        """Put P9S into ~30s interactive button learning mode (press any wall key to bind)."""
-        target_up = normalize_tid(target_tid) if target_tid else ""
-        arg1 = 0
-        arg2 = 0
-        if target_type == PANEL_TARGET_SWITCH:
-            if not target_up:
-                raise ValueError("switch learning mode requires target_tid")
-            wire_tid = target_up
-            arg1 = int(channel)
-            arg2 = 0
-        elif target_type == PANEL_TARGET_CURTAIN:
-            wire_tid = await self._ensure_host_tid_bound()
-            arg1 = int(route)
-            arg2 = int(curtain_action)
-        elif target_type == PANEL_TARGET_HA_EVENT:
-            wire_tid = await self._ensure_host_tid_bound()
-            arg1 = 0
-            arg2 = 0
-        elif target_type == PANEL_TARGET_LOCAL_SCENE:
-            if not (1 <= int(scene_id) <= 64):
-                raise ValueError(f"local scene_id must be 1..64, got {scene_id}")
-            wire_tid = await self._ensure_host_tid_bound()
-            arg1 = int(scene_id)
-            arg2 = 0
-        else:
-            wire_tid = target_up if target_up else await self._ensure_host_tid_bound()
-            arg1 = int(channel)
-            arg2 = int(route)
-
-        frame = build_cmd10_panel_key_learn_start(
-            0, wire_tid, target_type, arg1, arg2
-        )
-        self.state.panel_learning_active = True
-        self.state.panel_learning_target = {
-            "target_type": int(target_type),
-            "target_tid": target_up,
-            "target_channel": int(channel) if target_type == PANEL_TARGET_SWITCH else int(route),
-            "arg1": arg1,
-            "arg2": arg2,
-            "label": label,
-            "started_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        self._notify()
-        return await self._send_cmd10_with_ack(wire_tid, frame, wait_ack=False)
+        target = self._keys.legacy_target(target_type, target_tid, channel, None, label)
+        return await self._keys.legacy("learn", authorize, target=target, wait_ack=False, timeout=30.0)
 
     async def async_cancel_panel_key_learning(
         self,
         *,
         wait_ack: bool = True,
         timeout: float = 3.0,
+        authorize: Authorize | None = None,
     ) -> bool:
-        """Cancel active P9S button learning mode (target=host_tid slot-0, op=0x04)."""
-        host_tid = await self._ensure_host_tid_bound()
-        frame = build_cmd10_panel_key_learn_cancel(0, host_tid)
-        self.state.panel_learning_active = False
-        self.state.panel_learning_target = None
-        self._notify()
-        return await self._send_cmd10_with_ack(
-            host_tid,
-            frame,
-            ack_key=("panel_key_learn", host_tid, 0, PANEL_BIND_OP_CANCEL_LEARN),
-            expected_val=0,
-            wait_ack=wait_ack,
-            timeout=timeout,
-        )
+        return await self._keys.legacy("cancel", authorize, wait_ack=wait_ack, timeout=timeout)
 
     async def async_set_panel_key_led(
         self,
@@ -1939,6 +1991,7 @@ class P9SClient:
                 break
 
     def _cancel_pending_acks(self, exc: Exception) -> None:
+        self._keys.disconnect()
         for _, _, result in self._mapping_pending.values():
             if not result.done():
                 result.set_result(False)
@@ -1975,8 +2028,11 @@ class P9SClient:
     async def _send_mapped(self, binding: KSwitchBinding, tid: str, frame: bytes) -> None:
         """A persisted binding may be stale, or change while a relay waits for TX."""
         def check() -> None:
-            if (self.state.kswitch_bindings.get(binding.key) is not binding
-                    or binding.key in self._mapping_pending or not self._owns_mapping(binding)):
+            self._check_mapping_control()
+            self._mapping_store()
+            if (binding.relay_suspended or self.state.kswitch_bindings.get(binding.key) is not binding
+                    or binding.key in self._mapping_pending or binding.key in self._mapping_saves
+                    or not self._owns_mapping(binding)):
                 raise ValueError("面板绑定或网关归属已变更，取消转发")
 
         check()
@@ -2077,6 +2133,26 @@ class P9SClient:
         received = monotonic()
         if session:
             session.last_rx = received
+            if frame.cmd == 0x03 and session.challenge_reply is None:
+                session.challenge_reply = received
+            if session.login_tx is not None and session.first_rx_after_login is None:
+                session.first_rx_after_login = received
+        # Login starts with coord_id cleared. A later CMD03 cannot transfer an
+        # established session (or its cached terminals) to another gateway.
+        coord = self.state.coord_id
+        if (frame.cmd == 0x03 and len(frame.data) >= 10 and coord
+                and frame.data[:8].hex().upper() != coord):
+            self.state.last_panel_button_event = None
+            self.state.ready = False
+            self._ready_event.clear()
+            self._cancel_pending_acks(ConnectionError("网关会话身份已变化"))
+            if self._writer and not self._writer.is_closing():
+                self._writer.close()
+            raise _WrongGatewayError("网关会话身份已变化")
+        key_press = frame.cmd == 0x90 and frame.data[11:13] == b"\x81\x61"
+        if key_press and not self._keys.press_session_ready():
+            self.state.last_panel_button_event = None
+            return []
         if frame.cmd == 0x04:
             cid = frame.data[:8].hex().upper()
             if len(frame.data) < 8 or cid != self.state.coord_id or (
@@ -2084,48 +2160,14 @@ class P9SClient:
             ):
                 if session:
                     session.ignored += 1
-                _LOGGER.debug("Ignored unmatched P9S heartbeat host=%s bytes=%d", self.host, len(frame.data))
+                _LOGGER.debug("Ignored unmatched P9S heartbeat bytes=%d", len(frame.data))
                 return []
         if _LOGGER.isEnabledFor(logging.DEBUG):
-            d = frame.data
-            if frame.cmd == 0x90 and len(d) >= 13:
-                _LOGGER.debug(
-                    "P9S RX cmd=0x90 len_hi=0x%02X tid=%s sub=0x%02X fam=0x%02X body=%s",
-                    frame.seq,
-                    d[:8].hex().upper(),
-                    d[11],
-                    d[12],
-                    d[13:].hex().upper(),
-                )
-            elif frame.cmd == 0x07 and len(d) >= 11:
-                plen = d[10]
-                _LOGGER.debug(
-                    "P9S RX cmd=0x07 len_hi=0x%02X tid=%s sub=%d payload=%s",
-                    frame.seq,
-                    d[:8].hex().upper(),
-                    d[9],
-                    d[11 : 11 + plen].hex().upper(),
-                )
-            elif frame.cmd == 0x09 and len(d) >= 18:
-                _LOGGER.debug(
-                    "P9S RX cmd=0x09 len_hi=0x%02X coord=%s tid=%s",
-                    frame.seq,
-                    d[:8].hex().upper(),
-                    d[10:18].hex().upper(),
-                )
-            elif frame.cmd == 0x04:
-                _LOGGER.debug(
-                    "P9S RX cmd=0x04 heartbeat (#%d) host=%s",
-                    self.state.heartbeat_count + 1,
-                    self.host,
-                )
+            if frame.cmd == 0x90 and len(frame.data) >= 13:
+                _LOGGER.debug("P9S RX cmd=0x90 sub=0x%02X fam=0x%02X bytes=%d",
+                              frame.data[11], frame.data[12], len(frame.data))
             else:
-                _LOGGER.debug(
-                    "P9S RX cmd=0x%02X len_hi=0x%02X data=%s",
-                    frame.cmd,
-                    frame.seq,
-                    d.hex().upper(),
-                )
+                _LOGGER.debug("P9S RX cmd=0x%02X bytes=%d", frame.cmd, len(frame.data))
 
         # Exactly one reply per matching heartbeat. A failed write must reach
         # the session loop instead of marking this connection healthy.
@@ -2159,11 +2201,15 @@ class P9SClient:
                         # Experimental: retain in memory only, never on disk.
                         self._set_heartbeat_mode("cmd06")
                 session.max_write_ms = max(session.max_write_ms, elapsed_ms)
-            _LOGGER.debug("P9S TX cmd=0x%02X len_hi=0x%02X host=%s bytes=%d write_ms=%.2f",
-                          ack[4], ack[2], self.host, len(ack), elapsed_ms)
+            _LOGGER.debug("P9S TX cmd=0x%02X bytes=%d write_ms=%.2f", ack[4], len(ack), elapsed_ms)
 
         px_revision = self.state.px_revision
         events = self.state.apply_frame(frame)
+        if key_press:
+            self._keys.observe_gateway_key(frame.data)
+        elif frame.cmd == 0x07 and self.state.host_identification_pending:
+            # A rejected identification has no terminal_info event to invalidate old counts.
+            self._keys.revalidate_gateway_key_reports()
         # Downlink traffic can postpone the next heartbeat. Only an actual
         # reply from this session can extend the grace period, never a TX.
         if frame.cmd == 0x90 and events and frame.data[:8].hex().upper() in self._session_bound:
@@ -2178,11 +2224,18 @@ class P9SClient:
             if self.ac_scan is not None:
                 self.ac_scan.heartbeat()
         for ev in events:
-            if ev.get("type") == "discovered":
+            if ev.get("type") in ("panel_key_bind", "panel_key_learn"):
+                self._keys.report(ev)
+                continue
+            if ev.get("type") == "terminal_info":
+                self._keys.identified(ev["tid"])
+            elif ev.get("type") == "gateway_fw" and frame.data[:8].hex().upper() == self.state.coord_id:
+                self._keys.identified(None)
+            elif ev.get("type") == "discovered":
                 try:
                     await self._bind_if_needed(ev["tid"])
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("Failed auto-binding discovered tid %s: %s", ev["tid"], err)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Failed auto-binding discovered terminal")
             elif ev.get("type") == "local_pattern_ack" and self._pattern_ack is not None:
                 pending = self._pattern_ack
                 if pending[:4] == (ev["tid"], ev["route"], ev["total"], ev["index"]) and not pending[-1].done():
@@ -2199,8 +2252,8 @@ class P9SClient:
             elif ev.get("type") == "switch":
                 self._confirm_command(("switch", ev["tid"], ev["channel"], 0), int(ev["on"]))
             elif ev.get("type") == "panel_climate_bind":
-                if not self._confirm_mapping(ev):
-                    continue
+                self._confirm_mapping(ev)
+                continue
             elif ev["type"] in ("kswitch_action", "kswitch_query"):
                 if self.state.ready and (not self._control_allowed or self._control_allowed()):
                     try:
@@ -2224,8 +2277,6 @@ class P9SClient:
                 "system_base",
                 "panel_display",
                 "panel_global",
-                "panel_key_bind",
-                "panel_key_learn",
                 "panel_key_led",
             ):
                 if ev["type"] == "panel_global":
@@ -2290,17 +2341,15 @@ class P9SClient:
         coord_id = self.expected_coord_id or self.state.coord_id
         if not coord_id:
             return False
-        now = asyncio.get_running_loop().time()
+        now = monotonic()
         if not force and (now - self._last_rediscover_ts) < self.rediscover_cooldown:
             return False
         self._last_rediscover_ts = now
+        generation = self._endpoint_generation
+        old = self.host, self.port
 
         prefix = self.subnet_prefix or subnet_prefix_from_ip(self.host)
-        _LOGGER.info(
-            "Re-scanning LAN (prefix=%s) to locate ThinkHome P9S coord_id=%s after DHCP IP change...",
-            prefix,
-            coord_id,
-        )
+        _LOGGER.info("Re-scanning LAN for ThinkHome P9S after DHCP IP change")
         try:
             if self._rediscover_fn is not None:
                 gw = await self._rediscover_fn(coord_id, prefix, self.port)
@@ -2314,44 +2363,59 @@ class P9SClient:
                     connection_factory=self._connection_factory,
                 )
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("LAN re-discovery for coord_id=%s failed: %s", coord_id, err)
+            _LOGGER.warning("LAN re-discovery failed (%s)", type(err).__name__)
             return False
 
-        if gw is None:
-            _LOGGER.info("LAN re-discovery did not find coord_id=%s yet", coord_id)
+        if (not isinstance(gw, DiscoveredGateway) or not gw.matches(coord_id, old[1])
+                or gw.checked_at is None or not now <= gw.checked_at <= monotonic()
+                or generation != self._endpoint_generation
+                or self._stop_event.is_set() or self.state.connected
+                or old != (self.host, self.port) or not subnet_prefix_from_ip(gw.host)
+                or (prefix and subnet_prefix_from_ip(gw.host) != prefix)):
             return False
-
-        if gw.host != self.host:
-            old_host = self.host
-            self.host = gw.host
-            new_prefix = subnet_prefix_from_ip(gw.host)
-            if new_prefix:
-                self.subnet_prefix = new_prefix
-            self.ip_migration_count += 1
-            _LOGGER.warning(
-                "ThinkHome P9S (%s) moved IP via DHCP: %s -> %s (source=%s)",
-                coord_id,
-                old_host,
-                gw.host,
-                gw.source,
-            )
-            if self._on_host_changed is not None:
-                try:
-                    self._on_host_changed(gw.host)
-                except Exception:  # noqa: BLE001
-                    _LOGGER.exception("Error in on_host_changed callback")
-            self._notify()
+        if gw.host == self.host:
+            return True
+        if self._on_host_changed:
+            try:
+                if not self._on_host_changed(old, gw):
+                    return False
+            except Exception:
+                _LOGGER.warning("Gateway address change declined")
+                return False
+        self.accept_endpoint(gw.host, gw.port)
+        self.ip_migration_count += 1
+        self._notify()
         return True
 
+    def accept_endpoint(self, host: str, port: int) -> None:
+        """Invalidate earlier attempts after the entry has accepted the change."""
+        if (host, port) != (self.host, self.port):
+            self._endpoint_generation += 1
+            self.host, self.port = host, port
+            self.subnet_prefix = subnet_prefix_from_ip(host)
+
     async def _run_single_session(self) -> None:
-        _LOGGER.info("Connecting to ThinkHome P9S at %s:%s", self.host, self.port)
+        generation = self._endpoint_generation
+        if self._endpoint_busy and self._endpoint_busy(self.host, self.port):
+            raise _WrongGatewayError("Endpoint already in use by another gateway")
+        _LOGGER.info("Connecting to ThinkHome P9S")
         reader, writer = await asyncio.wait_for(
             self._connection_factory(self.host, self.port),
             timeout=5.0,
         )
+        if (generation != self._endpoint_generation or self._stop_event.is_set()
+                or (self._endpoint_busy and self._endpoint_busy(self.host, self.port))):
+            writer.close()
+            raise ConnectionError("Gateway endpoint changed during connection")
+        self._keys.new_session()
         self._writer = writer
         self.state.upgrading = False
         self._clock_sync_pending = False
+        # Never change format on a live socket when the user opts out.
+        if not self._early_enabled():
+            self._early_count = 0
+            if self._early_trial:
+                self._set_heartbeat_mode("normal")
         session = self._hb_session = _HeartbeatSession(monotonic(), mode=self._heartbeat_mode)
         self._last_heartbeat = None
         self._last_live_signal = None
@@ -2384,8 +2448,7 @@ class P9SClient:
                     discovery_opened = False
                     session.closed_discovery = monotonic()
                     _LOGGER.info(
-                        "Live zero-sandbox discovery window finished (coord=%s, discovered=%d)",
-                        cid,
+                        "Live zero-sandbox discovery window finished (discovered=%d)",
                         len(self.state.discovered_terminals),
                     )
                 except Exception:  # noqa: BLE001
@@ -2473,9 +2536,7 @@ class P9SClient:
             self._ready_event.set()
             self._notify()
             _LOGGER.info(
-                "ThinkHome P9S session ready (host=%s, coord=%s; live RS-485 discovery active for %.0fs)",
-                self.host,
-                self.state.coord_id,
+                "ThinkHome P9S session ready (live RS-485 discovery active for %.0fs)",
                 window,
             )
 
@@ -2505,6 +2566,7 @@ class P9SClient:
                 session.outcome = "control_reconnect"
             self._hb_history.append(session.snapshot())
             self._finish_heartbeat_session(session)
+            self._keys.disconnect()
             self._hb_session = None
             self.state.ready = False
             self._ready_event.clear()
@@ -2548,8 +2610,8 @@ class P9SClient:
                 consecutive_failures = 0
             except asyncio.CancelledError:
                 raise
-            except _WrongGatewayError as err:
-                _LOGGER.warning("%s; triggering immediate DHCP IP re-discovery", err)
+            except _WrongGatewayError:
+                _LOGGER.warning("Unexpected gateway, triggering immediate DHCP IP re-discovery")
                 found = await self._try_rediscover_host(force=True)
                 if found:
                     consecutive_failures = 0
@@ -2571,10 +2633,10 @@ class P9SClient:
                     consecutive_failures += 1
                 delay = self.reconnect_delays[min(consecutive_failures - 1, len(self.reconnect_delays) - 1)]
                 _LOGGER.warning(
-                    "ThinkHome P9S connection lost/failed (host=%s:%s, %s, attempt=%d); retrying in %.1fs",
+                    "ThinkHome P9S connection lost/failed (host=%s:%s, %s, attempt=%d), retrying in %.1fs",
                     self.host,
                     self.port,
-                    str(err) or type(err).__name__,
+                    type(err).__name__,
                     consecutive_failures,
                     delay,
                 )

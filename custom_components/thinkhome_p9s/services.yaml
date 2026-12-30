@@ -1,6 +1,6 @@
 send_raw_command:
   name: 发送原始 CMD 0x10 透传指令
-  description: 向任意 ThinkHome P9S 子终端发送底层 22 字节 CMD 0x10 帧（用于未收录或自定义设备；受全局只读模式保护）。
+  description: 向 ThinkHome P9S 子终端发送底层 CMD 0x10 指令。受全局只读模式保护，禁止透传面板绑定族 0x61 和 0x64。
   fields:
     tid:
       name: 终端 TID
@@ -10,7 +10,7 @@ send_raw_command:
         text:
     family:
       name: 协议族 (Family)
-      description: 线缆族代码（十进制或十六进制如 0x11、0x71）
+      description: 协议族代码（十进制或带 0x 前缀的十六进制，如 0x11、0x71）。不允许 97（0x61）和 100（0x64）。
       required: true
       selector:
         number:
@@ -218,7 +218,7 @@ set_panel_light:
 
 bind_panel_key:
   name: 绑定 K8pro 物理按键
-  description: 直接将 K8pro 面板指定按键（1..10）与手势绑定到灯光/空开（自动换算 P9S 内部全局通道号）、窗帘、HA 虚拟按键事件（0x30）或 P9S 本地场景（1..64），写入 P9S Flash 断电持久化。
+  description: 管理员仅可修改已核实且原设置可恢复的普通键手势。支持同网关已核实的 P8C 普通照明或 HA 事件。未登记时请先在面板按键中登记与校准。
   fields:
     panel_tid:
       name: K8pro 面板 TID
@@ -237,6 +237,7 @@ bind_panel_key:
           mode: box
     gesture:
       name: 触发手势
+      description: 旧名称 long 或长按仍发 03（三击），release 或释放仍发 F0（长按）。建议三击选 3，长按选 240。
       default: single
       selector:
         select:
@@ -246,33 +247,31 @@ bind_panel_key:
             - "long"
             - "quad"
             - "release"
+            - "3"
+            - "240"
     target_type:
       name: 绑定目标类型
-      description: switch=灯光/空开/调光, curtain=窗帘, ha_event=HA 虚拟按键事件(thinkhome_p9s_button_press), local_scene=P9S 本地场景
+      description: switch 为已核实的 P8C 普通照明，ha_event 发送 thinkhome_p9s_button_press 事件。
       required: true
       default: switch
       selector:
         select:
           options:
             - "switch"
-            - "curtain"
             - "ha_event"
-            - "local_scene"
-            - "dimmer"
-            - "cct"
     target_tid:
-      name: 目标设备 TID（绑定灯光/空开时填写）
-      description: 例如 P8C 或 P9C 的 16 位终端 ID，插件自动换算全局通道号
+      name: 目标设备 TID（绑定普通照明时填写）
+      description: 已核实的 P8C 终端 ID，插件自动换算全局通道号
       required: false
       selector:
         text:
     channel:
-      name: 目标通道号（P8C 为 1..8，P9C 为 1）
+      name: 目标通道号（P8C 为 1..8）
       default: 1
       selector:
         number:
           min: 1
-          max: 64
+          max: 8
           mode: box
     global_ch:
       name: 手动指定 P9S 全局通道号（可选高级项）
@@ -283,30 +282,6 @@ bind_panel_key:
           min: 1
           max: 254
           mode: box
-    route:
-      name: 窗帘路号（target_type=curtain 时填写）
-      default: 1
-      selector:
-        number:
-          min: 1
-          max: 64
-          mode: box
-    curtain_action:
-      name: 窗帘动作（target_type=curtain 时填写）
-      selector:
-        select:
-          options:
-            - "open"
-            - "stop"
-            - "close"
-    scene_id:
-      name: 本地场景号（target_type=local_scene 时填写，1..64）
-      default: 1
-      selector:
-        number:
-          min: 1
-          max: 64
-          mode: box
     label:
       name: 备注名称（可选，保存在 HA 本地绑定记录）
       required: false
@@ -315,7 +290,7 @@ bind_panel_key:
 
 unbind_panel_key:
   name: 解绑 K8pro 物理按键
-  description: 清除 K8pro 指定按键（1..10）和手势的绑定记录并从 P9S Flash 抹除。
+  description: 管理员解除一个已核实且可恢复的普通键手势。超时后请核实现状，勿重复发送。
   fields:
     panel_tid:
       name: K8pro 面板 TID
@@ -333,6 +308,7 @@ unbind_panel_key:
           mode: box
     gesture:
       name: 触发手势
+      description: 旧名称 long 或长按仍发 03（三击），release 或释放仍发 F0（长按）。建议三击选 3，长按选 240。
       default: single
       selector:
         select:
@@ -342,10 +318,12 @@ unbind_panel_key:
             - "long"
             - "quad"
             - "release"
+            - "3"
+            - "240"
 
 start_panel_key_learning:
   name: 进入 K8pro 按键学习模式
-  description: 让 P9S 进入约 30 秒按键学习模式，随后走到墙边按一下目标 K8pro 物理键即可自动完成绑定并回传精确按键号。
+  description: 仅限管理员，所有可能写入的键均须核实且可恢复。按下可能立即改写绑定并执行动作，禁止用来定位键位。
   fields:
     coord_id:
       name: 网关 Coord ID（可选）
@@ -360,45 +338,19 @@ start_panel_key_learning:
         select:
           options:
             - "switch"
-            - "curtain"
             - "ha_event"
-            - "local_scene"
     target_tid:
       name: 目标设备 TID（target_type=switch 时必填）
       required: false
       selector:
         text:
     channel:
-      name: 目标通道号（P8C 为 1..8，P9C 为 1）
+      name: 目标通道号（P8C 为 1..8）
       default: 1
       selector:
         number:
           min: 1
-          max: 64
-          mode: box
-    route:
-      name: 窗帘路号（target_type=curtain 时填写）
-      default: 1
-      selector:
-        number:
-          min: 1
-          max: 64
-          mode: box
-    curtain_action:
-      name: 窗帘动作（target_type=curtain 时填写）
-      selector:
-        select:
-          options:
-            - "open"
-            - "stop"
-            - "close"
-    scene_id:
-      name: 本地场景号（target_type=local_scene 时填写，1..64）
-      default: 1
-      selector:
-        number:
-          min: 1
-          max: 64
+          max: 8
           mode: box
     label:
       name: 备注名称（可选）
@@ -408,7 +360,7 @@ start_panel_key_learning:
 
 cancel_panel_key_learning:
   name: 取消 K8pro 按键学习模式
-  description: 立即退出 P9S 当前的按键学习模式（CMD 0x10 sel=0x0F fam=0x61 op=0x04）。
+  description: 管理员请求取消学习。未收到匹配确认时仍须现场核实退出状态。
   fields:
     coord_id:
       name: 网关 Coord ID（可选）
@@ -1242,7 +1194,7 @@ set_kswitch_setting:
 
 set_wall_switch:
   name: 设置墙壁开关绑定 (family 0x61)
-  description: "对应 WallSwitchSet Write / WriteWirelessPanel / WritePanelStatus / Setting 四种布局。"
+  description: "有线绑定与面板按键服务共用管理员校验及单项事务。状态控制独立，无线绑定与全局设置不开放。"
   fields:
     tid:
       name: 墙壁开关/面板 TID
@@ -1305,9 +1257,7 @@ set_wall_switch:
         select:
           options:
             - "write"
-            - "wireless"
             - "status"
-            - "setting"
     panel_id:
       name: panelID（4 字节十六进制）
       required: false

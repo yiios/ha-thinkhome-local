@@ -11,8 +11,9 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
-from .const import DEFAULT_FLOOR_ROUTES, HW_TYPE_P9X_DN
-from .entity import ThinkHomeEntity
+from .const import DEFAULT_FLOOR_ROUTES, DOMAIN, HW_TYPE_K8PRO, HW_TYPE_P9X_DN
+from .entity import ThinkHomeEntity, guarded_add_entities
+from .panel_keys import valid_panel_terminal
 
 
 async def async_setup_entry(
@@ -21,9 +22,11 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "button", async_add_entities)
     async_add_entities([ThinkHomeSyncTimeButton(runtime)])
     ac_added = False
     floor_added: set[tuple[str, int]] = set()
+    panels_added: set[str] = set()
 
     def add_buttons() -> None:
         nonlocal ac_added
@@ -32,6 +35,9 @@ async def async_setup_entry(
             ac_added = True
             new.append(ThinkHomeRediscoverACButton(runtime))
         for tid, term in runtime.terminals.items():
+            if term.hw_type == HW_TYPE_K8PRO and tid not in panels_added:
+                panels_added.add(tid)
+                new.append(ThinkHomePanelKeySettingsButton(runtime, tid, entry.entry_id))
             if term.hw_type != HW_TYPE_P9X_DN:
                 continue
             for route in (*DEFAULT_FLOOR_ROUTES, *term.floor_routes):
@@ -43,6 +49,47 @@ async def async_setup_entry(
 
     entry.async_on_unload(runtime.client.add_listener(add_buttons))
     add_buttons()
+
+
+class ThinkHomePanelKeySettingsButton(ThinkHomeEntity, ButtonEntity):
+    """Device-page shortcut only. The options flow owns all binding changes."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:gesture-tap-button"
+    _attr_translation_key = "panel_key_settings"
+
+    def __init__(self, runtime: ThinkHomeRuntime, tid: str, entry_id: str) -> None:
+        super().__init__(runtime, tid, "panel_key_settings")
+        self._entry_id = entry_id
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
+        return {"thinkhome_panel_entry": self._entry_id}
+
+    @property
+    def available(self) -> bool:
+        state = self._client.state
+        term = self._runtime.terminals.get(self._tid)
+        device = getattr(self, "device_entry", None)
+        # Use the transaction layer's live identification without cloning the store on every push.
+        keys = self._client._keys
+        return bool(
+            self._runtime.write_allowed and state.ready and state.connected and not state.upgrading
+            and state.fw_version and not keys._gateway_stale and keys._online(self._tid)
+            and term and term.hw_type == HW_TYPE_K8PRO and valid_panel_terminal(term)
+            and not (device and device.disabled)
+        )
+
+    async def async_press(self) -> None:
+        """A service call cannot open a dialog in the requesting browser."""
+        message = "Open ThinkHome Local → Configure → Panel keys, select the K8pro, then choose Set binding directly."
+        try:
+            from homeassistant.exceptions import ServiceValidationError
+        except ImportError:
+            raise HomeAssistantError(message) from None
+        raise ServiceValidationError(
+            message, translation_domain=DOMAIN, translation_key="panel_key_settings"
+        )
 
 
 class ThinkHomeUnlockFloorPanelButton(ThinkHomeEntity, ButtonEntity):

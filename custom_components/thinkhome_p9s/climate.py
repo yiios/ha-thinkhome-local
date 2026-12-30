@@ -32,12 +32,13 @@ from .const import (
     AC_MODE_RAW_LABELS,
     AC_SWING_MAP,
     DEFAULT_FLOOR_ROUTES,
+    DOMAIN,
     PX_FAN_MAPS,
     HVAC_TO_AC_MODE,
     HW_TYPE_P9X_DN,
     SWING_TO_AC_WIND,
 )
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities, terminal_prefix
 from .protocol import ClimateZoneState
 
 _STR_TO_HVAC: dict[str, HVACMode] = {
@@ -148,6 +149,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "climate", async_add_entities)
     manager = DynamicClimateManager(runtime, async_add_entities)
 
     # Restore previously discovered AC routes from HA's Entity Registry so they are
@@ -155,13 +157,17 @@ async def async_setup_entry(
     # for slow VRV indoor-unit polling cycles.
     ent_reg = er.async_get(hass)
     known_ac_routes: list[tuple[str, int]] = []
+    scoped_prefix = terminal_prefix(entry.entry_id)
     for reg_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        if reg_entry.platform != DOMAIN or reg_entry.domain != "climate":
+            continue
         uid = reg_entry.unique_id or ""
-        if uid.startswith("thinkhome_p9s_") and "_ac_route_" in uid:
-            rest = uid[len("thinkhome_p9s_") :]
-            tid_part, _, route_part = rest.partition("_ac_route_")
-            if len(tid_part) == 16 and route_part.isdigit():
-                known_ac_routes.append((tid_part.upper(), int(route_part)))
+        prefix = scoped_prefix if uid.startswith(scoped_prefix) else f"{DOMAIN}_"
+        if not uid.startswith(prefix):
+            continue
+        tid_part, _, route_part = uid.removeprefix(prefix).partition("_ac_route_")
+        if len(tid_part) == 16 and route_part.isdigit():
+            known_ac_routes.append((tid_part.upper(), int(route_part)))
     if known_ac_routes:
         manager.restore_known_ac_routes(known_ac_routes)
 

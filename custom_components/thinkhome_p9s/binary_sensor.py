@@ -14,7 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import FAM_SECURITY, HW_TYPE_ENV_SENSOR, HW_TYPE_P9X_CL, HW_TYPE_SECURITY
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 from .protocol import SecurityZoneState
 
 
@@ -71,6 +71,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "binary_sensor", async_add_entities)
     async_add_entities([ThinkHomeGatewayConnectivity(runtime)])
     manager = DynamicReadOnlyTerminalManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)

@@ -31,7 +31,7 @@ from .const import (
     CURTAIN_VAL_STOP,
     HW_TYPE_P9X_CL,
 )
-from .entity import ThinkHomeEntity
+from .entity import ThinkHomeEntity, guarded_add_entities
 from .protocol import CurtainState
 
 
@@ -77,6 +77,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = get_runtime(hass, entry)
+    async_add_entities = guarded_add_entities(hass, entry.entry_id, "cover", async_add_entities)
     manager = DynamicCoverManager(runtime, async_add_entities)
     unsub = runtime.client.add_listener(manager.sync_live_entities)
     entry.async_on_unload(unsub)

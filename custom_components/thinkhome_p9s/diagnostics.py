@@ -8,7 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from . import get_runtime
-from .const import DOMAIN
+from .const import DOMAIN, FAM_PANEL_BIND
 
 
 def _mask_tid(tid: str | None) -> str | None:
@@ -163,14 +163,13 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
             "route": route,
             "last_attr_hex": rd.last_attr.hex().upper(),
         }
-        for (tid, fam, route), rd in sorted(st.raw_devices.items())
+        for (tid, fam, route), rd in sorted(st.raw_devices.items()) if fam != FAM_PANEL_BIND
     ]
 
     cmd07_samples_out = [
         {
             "tid": _mask_tid(tid),
             "subtype": sub,
-            "payload_hex": info.get("payload_hex"),
             "last_ts": info.get("last_ts"),
         }
         for (tid, sub), info in sorted(st.cmd07_samples.items())
@@ -187,21 +186,25 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
             "last_ts": info.get("last_ts"),
         }
         for (tid, sub_cmd, fam, route_key), info in sorted(st.cmd90_samples.items())
+        if fam != FAM_PANEL_BIND
     ]
 
     recent_frames_out: list[dict[str, Any]] = []
     for item in st.recent_frames[-80:]:
-        cp = dict(item)
+        if item.get("fam", item.get("family")) in (FAM_PANEL_BIND, "0x61", "61"):
+            continue
+        cp = {k: item[k] for k in ("ts", "cmd", "tid", "sub", "fam") if k in item}
         if "tid" in cp:
             cp["tid"] = _mask_tid(cp["tid"])
         recent_frames_out.append(cp)
 
+    snap = client.panel_snapshot()
+    observation_ready, key_reports = client._keys.gateway_key_observation()  # noqa: SLF001
     return {
         "integration": DOMAIN,
         "entry": {
-            "entry_id": entry.entry_id,
             "read_only": runtime.read_only,
-            "options": dict(entry.options or {}),
+            "options": {k: v for k, v in (entry.options or {}).items() if type(v) is bool},
         },
         "gateway": {
             "host_masked": _mask_host(client.host),
@@ -226,6 +229,8 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
             "time_sync_count": st.time_sync_count,
             **st.clock_diagnostics(),
         },
+        "gateway_key_observation_ready": observation_ready,
+        "gateway_key_reports": key_reports,
         "terminals": terminals_out,
         "ac_zones": ac_zones_out,
         "ac_scan": client.ac_scan.snapshot() if client.ac_scan else None,
@@ -254,6 +259,11 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
         "raw_devices": raw_devices_out,
         "panel_bindings": {
             "key_bindings_count": len(st.panel_key_bindings),
+            "history_count": sum(r["state"] == "history" for r in snap["records"]),
+            "operator_original_count": len(snap["evidence"].get("originals", [])),
+            "pending": snap["pending"] is not None,
+            "review_count": len(snap["blocks"]),
+            "storage_error": bool(snap["storage_error"]),
             "climate_bindings_count": len(st.kswitch_bindings),
             "learning_active": st.panel_learning_active,
         },

@@ -10,6 +10,7 @@ import ast
 import asyncio
 from enum import Enum
 import importlib
+import json
 from pathlib import Path
 import socket
 import struct
@@ -75,17 +76,23 @@ def _install_ha_stubs() -> None:
         def __init_subclass__(cls, **kwargs):
             pass
 
+        def async_show_progress(self, *, step_id, progress_action, progress_task):
+            return dict(type="progress", step_id=step_id, action=progress_action, task=progress_task)
+
+        def async_show_progress_done(self, *, next_step_id):
+            return dict(type="done", step_id=next_step_id)
+
         async def async_set_unique_id(self, unique_id: str) -> None:
             self._unique_id = unique_id
 
         def _abort_if_unique_id_configured(self, updates=None) -> None:
             self._updates = updates
 
-        def async_show_menu(self, *, step_id: str, menu_options: list[str]) -> dict:
-            return {"type": "menu", "step_id": step_id, "menu_options": menu_options}
+        def async_show_menu(self, *, step_id: str, menu_options: list[str], **kwargs) -> dict:
+            return {"type": "menu", "step_id": step_id, "menu_options": menu_options, **kwargs}
 
-        def async_show_form(self, *, step_id: str, data_schema=None, errors=None) -> dict:
-            return {"type": "form", "step_id": step_id, "errors": errors or {}}
+        def async_show_form(self, *, step_id: str, data_schema=None, errors=None, **kwargs) -> dict:
+            return {"type": "form", "step_id": step_id, "errors": errors or {}, **kwargs}
 
         def async_create_entry(
             self, *, title: str, data: dict, options: dict | None = None
@@ -96,8 +103,11 @@ def _install_ha_stubs() -> None:
             return {"type": "abort", "reason": reason}
 
     class OptionsFlow:
-        def async_show_form(self, *, step_id: str, data_schema=None, errors=None) -> dict:
-            return {"type": "form", "step_id": step_id, "errors": errors or {}}
+        def async_abort(self, *, reason):
+            return dict(type="abort", reason=reason)
+
+        def async_show_form(self, *, step_id: str, data_schema=None, errors=None, **kwargs) -> dict:
+            return {"type": "form", "step_id": step_id, "errors": errors or {}, **kwargs}
 
         def async_create_entry(self, *, title: str, data: dict) -> dict:
             return {"type": "create_entry", "title": title, "data": data}
@@ -108,9 +118,11 @@ def _install_ha_stubs() -> None:
     mkmod("homeassistant.helpers")
     ha_dr = mkmod("homeassistant.helpers.device_registry")
     ha_dr.DeviceInfo = dict
+    ha_dr.async_get = lambda hass: types.SimpleNamespace(async_get_device=lambda **kw: None)
 
     ha_er = mkmod("homeassistant.helpers.entity_registry")
-    ha_er.async_get = lambda hass: None
+    ha_er.async_get = lambda hass: types.SimpleNamespace(async_get_entity_id=lambda *args: None)
+    ha_er.RegistryEntryDisabler = types.SimpleNamespace(DEVICE="device", CONFIG_ENTRY="config_entry")
     ha_er.async_entries_for_config_entry = lambda reg, entry_id: []
 
     ha_ent = mkmod("homeassistant.helpers.entity")
@@ -760,7 +772,7 @@ class TestProtocolCodecs(unittest.TestCase):
         self.assertEqual(cur.tilt, 30)
 
     def test_udp1011_beacon_parser(self) -> None:
-        raw = bytes.fromhex("6116000d01c0a80132001ac104999988889b7117")
+        raw = bytes.fromhex("6116000d01c0a80132001ac10499998888427117")
         parsed = parse_udp1011_beacon(raw)
         self.assertEqual(parsed, {"ip": "192.168.1.50", "coord_id": "001AC10499998888"})
         self.assertEqual(parse_udp1011_beacon(raw.hex().encode("ascii")), parsed)
@@ -953,6 +965,113 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.stop()
 
+    async def test_early_trial_is_entry_local_and_conservative(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        single = mod._HeartbeatSession(
+            started=0, ready=1, received=1, normal_writes=1, first_beat=21,
+            last_beat=21, last_rx=21, outcome="ConnectionResetError",
+        )
+        double = replace(single, received=2, normal_writes=2, last_beat=41,
+                         last_rx=41, closed_discovery=46, outcome="read_timeout")
+        default = P9SClient("192.0.2.1")
+        enabled = True
+        client = P9SClient("192.0.2.2", early_ack_enabled=lambda: enabled)
+        with patch.object(mod, "monotonic", return_value=51) as clock:
+            finish = client._finish_heartbeat_session
+            for change in (dict(outcome="control_reconnect"), dict(outcome="rescan"),
+                           dict(outcome="stopped"), dict(outcome="peer_closed"),
+                           dict(outcome="heartbeat_write_failed"), dict(ready=None),
+                           dict(received=0, normal_writes=0), dict(ignored=1),
+                           dict(normal_writes=0), dict(last_rx=22), dict(first_beat=1),
+                           dict(last_clock=20), dict(control_or_refresh=True), dict(max_write_ms=200)):
+                finish(single)
+                finish(replace(single, **change))
+                self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], 0, change)
+            other = P9SClient("192.0.2.3", early_ack_enabled=lambda: True)
+            for count, sample in enumerate((double, single, double, single), 1):
+                clock.return_value = 89 if sample is double else 51
+                default._finish_heartbeat_session(sample)
+                if count <= 2:
+                    other._finish_heartbeat_session(sample)
+                finish(sample)
+                if count < 4:
+                    self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+                    self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], count)
+            self.assertEqual(other.heartbeat_diagnostics()["early_disconnects"], 2)
+            self.assertEqual(other.heartbeat_diagnostics()["mode"], "normal")
+            self.assertEqual(default.heartbeat_diagnostics()["mode"], "normal")
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
+            self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
+            trial = mod._HeartbeatSession(started=51, mode="cmd06_trial")
+            finish(replace(trial, outcome="rescan"))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
+            finish(replace(trial, outcome="ConnectionResetError"))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+            self.assertEqual(client.heartbeat_diagnostics()["cooldown_s"], 1800)
+            for _ in range(5):
+                finish(single)
+            self.assertEqual(client.heartbeat_diagnostics()["early_disconnects"], 0)
+            clock.return_value = 2051
+            shifted = replace(single, started=2000, ready=2001, first_beat=2021,
+                              last_beat=2021, last_rx=2021)
+            for _ in range(4):
+                finish(shifted)
+            self.assertTrue(client.heartbeat_diagnostics()["early_ack_active"])
+            enabled = False
+            finish(replace(shifted, mode="cmd06_trial", outcome="rescan"))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+            self.assertFalse(client.heartbeat_diagnostics()["early_ack_active"])
+
+    async def test_early_trial_wire_and_opt_out(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        enabled = True
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.01, bind_interval=0.001, reconnect_delays=(0.04,),
+            discovery_window=0.02, read_timeout=4, early_ack_enabled=lambda: enabled,
+        )
+        beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
+        with patch.object(mod, "monotonic", return_value=51.0) as clock:
+            for _ in range(4):
+                client._finish_heartbeat_session(mod._HeartbeatSession(
+                    started=0, ready=1, received=1, normal_writes=1, first_beat=21,
+                    last_beat=21, last_rx=21, outcome="ConnectionResetError"))
+            await client.start()
+            try:
+                await client.wait_ready(3)
+                writer = self.mock._writers[-1]
+                for count, offset in enumerate((20, 40, 65, 85, 105, 125, 145), 1):
+                    clock.return_value = 51 + offset
+                    if count == 7:
+                        enabled = False
+                    writer.write(beat)
+                    await writer.drain()
+                    await self._wait_until(lambda: self.mock.hb_acks_received == count)
+                    self.assertEqual(self.mock.heartbeat_frames[-1], bytes.fromhex("5AA5000106F95BB5"))
+                    self.assertEqual(client.heartbeat_diagnostics()["mode"],
+                                     "cmd06" if count >= 6 else "cmd06_trial")
+                diag = client.heartbeat_diagnostics()["current"]
+                for field in ("challenge_reply_s", "login_tx_s", "discovery_first_tx_s",
+                              "discovery_second_tx_s", "first_rx_after_login_s"):
+                    self.assertIsNotNone(diag[field], field)
+                self.assertEqual(diag["first_heartbeat_s"], 20)
+                self.assertFalse(diag["control_or_refresh"])
+                self.assertEqual(self.mock.login_count, 1)
+                writer.close()
+                await self._wait_until(lambda: self.mock.login_count == 2 and client.state.ready)
+                self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+                self.mock._writers[-1].write(beat)
+                await self._wait_until(lambda: self.mock.hb_acks_received == 8)
+                self.assertEqual(self.mock.heartbeat_frames[-1], build_cmd16_heartbeat_ack(0))
+                self.assertFalse(self.mock.cmd10_received)
+            finally:
+                await client.stop()
+
     async def test_cmd06_after_repeated_three_beat_timeouts(self):
         from unittest.mock import patch
         from custom_components.thinkhome_p9s import client as mod
@@ -1076,6 +1195,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         flow = ThinkHomeP9SOptionsFlow(entry)
         with patch.object(flow, "async_show_form", side_effect=lambda **kw: kw) as show:
             await flow.async_step_init()
+            self.assertIn("early_ack_trial", show.call_args.kwargs["data_schema"])
             self.assertNotIn("short_heartbeat", show.call_args.kwargs["data_schema"])
 
         async def load():
@@ -1085,6 +1205,15 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
 
         client = await load()
         self.assertFalse(client.heartbeat_diagnostics()["short_heartbeat"])
+        self.assertFalse(client.heartbeat_diagnostics()["early_ack_enabled"])
+        with patch.object(flow, "async_create_entry", side_effect=lambda **kw: kw):
+            saved = await flow.async_step_init({"early_ack_trial": True})
+            self.assertEqual(saved["data"], {**entry.options, "early_ack_trial": True})
+            entry.options = saved["data"]
+            self.assertTrue(client.heartbeat_diagnostics()["early_ack_enabled"])
+            saved = await flow.async_step_init({"early_ack_trial": False})
+            entry.options = saved["data"]
+            self.assertFalse(client.heartbeat_diagnostics()["early_ack_enabled"])
         client._set_heartbeat_mode("trial")
         self.assertFalse(updates)
         client._set_heartbeat_mode("short")
@@ -1737,25 +1866,20 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
     async def test_instant_config_flow_stores_no_locked_device_list(self) -> None:
         cf_mod = importlib.import_module("custom_components.thinkhome_p9s.config_flow")
         flow = cf_mod.ThinkHomeP9SConfigFlow()
-        menu = await flow.async_step_user()
-        self.assertEqual(menu["type"], "menu")
-        self.assertEqual(menu["menu_options"], ["scan_lan", "manual"])
+        from custom_components.thinkhome_p9s import _DISCOVERY_KEY
+        from custom_components.thinkhome_p9s.discovery import GatewayDiscovery
 
-        orig_probe = cf_mod.async_probe_p9s
-
-        async def _fake_probe(host: str, port: int = 3030, timeout: float = 10.0):
-            return await orig_probe(host, port, timeout=2.0, connection_factory=self.mock.connect)
-
-        cf_mod.async_probe_p9s = _fake_probe
-        try:
-            res = await flow.async_step_manual({"host": "192.168.1.50", "port": 3030})
-            self.assertEqual(res["type"], "create_entry")
-            self.assertEqual(res["title"], "ThinkHome Local (192.168.1.50 · 8888)")
-            self.assertEqual(set(res["data"].keys()), {"host", "port", CONF_COORD_ID})
-            self.assertEqual(res["data"][CONF_COORD_ID], self.gateway_coord)
-            self.assertFalse(res["options"][CONF_READ_ONLY])
-        finally:
-            cf_mod.async_probe_p9s = orig_probe
+        flow.hass = types.SimpleNamespace(
+            data={_DISCOVERY_KEY: GatewayDiscovery(connection_factory=self.mock.connect)},
+            config_entries=types.SimpleNamespace(async_entries=lambda domain: []),
+        )
+        res = await flow.async_step_manual({"host": "192.168.1.50", "port": 3030})
+        self.assertEqual(res["type"], "create_entry")
+        self.assertEqual(res["title"], "ThinkHome Local (192.168.1.50 · 8888)")
+        self.assertEqual(set(res["data"].keys()), {"host", "port", CONF_COORD_ID})
+        self.assertEqual(res["data"][CONF_COORD_ID], self.gateway_coord)
+        self.assertFalse(res["options"][CONF_READ_ONLY])
+        self.assertIsNone(flow._updates)
 
     async def test_dhcp_ip_change_and_ip_collision_self_healing(self) -> None:
         """Verify automatic IP migration by coord_id when DHCP changes P9S IP."""
@@ -1791,7 +1915,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             "192.168.1.50",
             3030,
             expected_coord_id=self.gateway_coord,
-            on_host_changed=migrated_hosts.append,
+            on_host_changed=lambda old, gw: migrated_hosts.append(gw.host) is None,
             post_login_wait=0.05,
             bind_interval=0.02,
             discovery_window=0.2,
@@ -2015,6 +2139,7 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lights), 4)
         for ch, entity in enumerate(lights, 1):
             self.assertEqual(entity._attr_unique_id, f"thinkhome_p9s_{tid.lower()}_dim_{ch}")
+            self.assertFalse(entity._attr_entity_registry_enabled_default)
             self.assertEqual(entity._attr_supported_color_modes, {light.ColorMode.BRIGHTNESS})
             self.assertIsNone(entity.brightness)
 
@@ -2039,10 +2164,14 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         # A second unit can send its first brightness value before its hardware report.
         tid = "041BE90000000002"
         await report(0x90, "FFFE01811200000400000064")
+        await report(0x90, "FFFE01811100000100000000")
+        await report(0x90, "FFFE01811100000200000000")
+        self.assertEqual(len(lights), 4)
         await report(7, "000506001801071802")
         self.assertEqual(len({e._attr_unique_id for e in lights}), 8)
         self.assertEqual(len(lights), 8)
-        self.assertEqual(lights[4].brightness, 255)
+        self.assertFalse(any(e._attr_entity_registry_enabled_default for e in lights))
+        self.assertEqual(lights[7].brightness, 255)
         self.assertEqual(lights[3].brightness, 0)
 
     async def test_p4dc_direct_sliders_and_on_restore_each_channel(self):
@@ -2079,6 +2208,7 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
 
         await report(t1, 0x90, "FFFE01811200000400000025")
         self.assertFalse(sliders)
+        self.assertFalse(lights)
         for tid in (t1, t1, t2):
             await report(tid, 7, "000506001801071801")
         self.assertEqual(len(sliders), 8)
@@ -2096,6 +2226,13 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
                 check_tx(t1, ch, pct)
         # Writes alone must not overwrite confirmed state or the restore value.
         self.assertEqual(sliders[3].native_value, 37)
+        for pct in (0, 1, 100, 37):
+            await sliders[3].async_set_native_value(pct)
+            check_tx(t1, 4, pct)
+            await report(t1, 0x90, f"FFFE011112000004000000{pct:02X}")
+            self.assertEqual(sliders[3].native_value, pct)
+            self.assertEqual(ch4.is_on, pct > 0)
+            self.assertIsNone(sliders[7].native_value)
         await ch4.async_turn_off()
         check_tx(t1, 4, 0)
         await report(t1, 0x90, "FFFE01111200000400000000")
@@ -2144,8 +2281,56 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
             types.SimpleNamespace(data={DOMAIN: {"test": runtime}}),
             types.SimpleNamespace(entry_id="test", async_on_unload=lambda fn: None), sliders.extend)
         self.assertFalse(sliders)
-        await light.ThinkHomeDimmerLight(runtime, tid, 1).async_turn_on()
+        entity = light.ThinkHomeDimmerLight(runtime, tid, 1)
+        self.assertTrue(entity._attr_entity_registry_enabled_default)
+        await entity.async_turn_on()
         client.async_set_dimmer_brightness.assert_awaited_once_with(tid, 1, 20, wait_ack=False)
+
+    async def test_fixed_and_reported_dimmer_channels_register_once(self):
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime, light
+        from custom_components.thinkhome_p9s.const import HW_TYPE_DIMMER_CCT, HW_TYPE_DIMMER_DALI
+
+        client = P9SClient("192.0.2.1")
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        manager = light.DynamicLightManager(runtime, lambda _: None)
+        cct, dali = "041BE90000000004", "041BE90000000005"
+        for tid, model, channel in ((cct, HW_TYPE_DIMMER_CCT, 2), (dali, HW_TYPE_DIMMER_DALI, 7)):
+            client.state._ensure_discovered(tid).hw_type = model
+            raw = build_5a(0, 0x90, bytes.fromhex(tid + f"FFFE0181120000{channel:02X}00000032"))
+            client.state.apply_frame(StreamParser5A().feed(raw)[0])
+
+        lights = manager.sync_live_entities()
+        self.assertEqual([(e._tid, e._channel) for e in lights], [(cct, 1), (cct, 2), (dali, 7)])
+        self.assertEqual([e.brightness for e in lights], [None, 128, 128])
+        for entity in lights:
+            self.assertTrue(entity._attr_entity_registry_enabled_default)
+            self.assertEqual(entity._attr_supported_color_modes, {light.ColorMode.COLOR_TEMP})
+        self.assertFalse(manager.sync_live_entities())
+
+    async def test_unidentified_dimmer_fallback_and_unload(self):
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, light
+
+        client = P9SClient("192.0.2.1", discovery_window=0)
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        tid = "041BE90000000003"
+        raw = build_5a(0, 0x90, bytes.fromhex(tid + "FFFE01811200000400000064"))
+        client.state.apply_frame(StreamParser5A().feed(raw)[0])
+        hass = types.SimpleNamespace(data={DOMAIN: {"test": runtime}})
+        cleanup, lights = [], []
+        entry = types.SimpleNamespace(entry_id="test", async_on_unload=cleanup.append)
+        await light.async_setup_entry(hass, entry, lights.extend)
+        for unsubscribe in cleanup:
+            unsubscribe()
+        await asyncio.sleep(0.01)
+        self.assertFalse(lights)
+        cleanup.clear()
+        await light.async_setup_entry(hass, entry, lights.extend)
+        await asyncio.sleep(0.01)
+        entity, = lights
+        self.assertTrue(entity._attr_entity_registry_enabled_default)
+        self.assertEqual(entity.brightness, 255)
+        for unsubscribe in cleanup:
+            unsubscribe()
 
     async def test_legacy_auto_clock_option_cannot_override_read_only(self) -> None:
         from unittest.mock import AsyncMock
@@ -2669,6 +2854,86 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.state.time_sync_count, 2)
 
 
+class _PanelBackend:
+    """Write HA envelopes in a temporary directory. PanelStore verifies disk reads."""
+
+    def __init__(self, case):
+        from tempfile import TemporaryDirectory
+
+        self.key = "synthetic-panel"
+        self.path = Path(case.enterContext(TemporaryDirectory())) / self.key
+
+    async def async_load(self):
+        if not self.path.exists():
+            return None
+        return json.loads(self.path.read_text(encoding="utf-8"))["data"]
+
+    async def async_save(self, data):
+        self.path.write_text(json.dumps(dict(key=self.key, version=2, data=data)), encoding="utf-8")
+
+
+async def _attach_mapping_store(case, client):
+    from custom_components.thinkhome_p9s.panel_store import PanelStore
+
+    owner = dict(entry_id="entry", coord_id=client.state.coord_id)
+    store = PanelStore(_PanelBackend(case), client.state, **owner)
+    await client.async_attach_panel_store(store, **owner)
+    return store
+
+
+async def _wait_mapping_save(client):
+    await asyncio.wait_for(asyncio.gather(*client._mapping_saves.values()), 1)
+
+
+async def _register_learning_scope(case, client, panel, lamp, host, authorize):
+    """Synthetic fully documented 0013. Learning can affect any of its 50 slots."""
+    from custom_components.thinkhome_p9s.panel_store import PanelStore
+    from custom_components.thinkhome_p9s.protocol import PanelKeyBinding
+
+    state = client.state
+    state.fw_version = "1.2.3"
+    backend = _PanelBackend(case)
+    store = PanelStore(backend, state, entry_id="entry", coord_id=state.coord_id)
+    await client.async_attach_panel_store(store, entry_id="entry", coord_id=state.coord_id)
+    for tid, hw, physical in ((panel, HW_TYPE_K8PRO, 1), (lamp, HW_TYPE_P8C, 1), (host, HW_TYPE_P9S, 0)):
+        info = bytes.fromhex(tid + f"000506{hw:04X}010304{physical:02X}")
+        await client._handle_frame(StreamParser5A().feed(build_5a(0, 7, info))[0])
+
+    def identity(tid):
+        term = state.discovered_terminals[tid]
+        return dict(hw_type=term.hw_type, model=term.model, fw_version=term.fw_version,
+                    physical_num=term.physical_num)
+
+    keys, originals = [], []
+    for key in range(1, 11):
+        gestures = [1, 2, 3, 4, 240]
+        keys.append(dict(key_num=key, subpanel=0, position=f"position-{key}", page="main",
+                         kind="ordinary", reserved_reason="", basis="record", gestures=gestures))
+        for gesture in gestures:
+            slot = dict(entry_id="entry", coord_id=state.coord_id, panel_tid=panel, hw_type=HW_TYPE_K8PRO,
+                        retain=0, subpanel=0, panel_id="", panel_num=0, key_num=key, gesture=gesture)
+            old = PanelKeyBinding(panel, key, gesture, 0x10, 10, 0, lamp, 2, "原灯路")
+            originals.append(dict(slot=slot, binding=old.to_dict(), source="operator",
+                                  updated_at="2026-01-01T00:00:00"))
+    evidence = dict(
+        panels={panel: dict(**identity(panel), keys=keys, gateway_fw_version=state.fw_version,
+                            rule_version=1, layout=dict(name="fixture", orientation="front"))},
+        lights={lamp: dict(**identity(lamp), channels=[2, 3, 4])},
+        originals=originals,
+    )
+    snapshot = client.panel_snapshot()
+    await client.async_save_panel_evidence(
+        evidence, revision=snapshot["revision"], generation=snapshot["generation"], authorize=authorize,
+    )
+    return backend
+
+
+async def _wait_panel_settled(client):
+    async with asyncio.timeout(2):
+        while client.panel_snapshot()["pending"] is not None:
+            await asyncio.sleep(0)
+
+
 class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
     """Verify K8pro physical button dynamic binding (0x61) & HVAC screen binding (0x62 op=0xA0)."""
 
@@ -2772,20 +3037,24 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         t_p8c.hw_type = HW_TYPE_P8C
         t_p8c.physical_num = 1
 
-        # 1. Learning completion ACK: sub=0x1F fam=0x61 body=00 00 01 10 0B 00 01 01
+        # 1. The parser reports the wire data. Only a live transaction may attribute learning.
+        store._ensure_discovered(k8).hw_type = HW_TYPE_K8PRO
+        store._ensure_discovered(host).hw_type = HW_TYPE_P9S
         store.panel_learning_active = True
         store.panel_learning_target = {"target_tid": p8c, "target_channel": 3, "label": "客厅主灯"}
         f1 = build_5a(1, 0x90, bytes.fromhex(k8 + "FFFE011F61000001100B000101"))
         evs = store.apply_frame(parser.feed(f1)[0])
         self.assertEqual(evs[0]["type"], "panel_key_bind")
-        self.assertTrue(evs[0]["learned"])
-        self.assertFalse(store.panel_learning_active)
-        kb = store.panel_key_bindings[(k8, 1, PANEL_GESTURE_SINGLE)]
-        self.assertEqual(kb.target_type, PANEL_TARGET_SWITCH)
-        self.assertEqual(kb.target_arg1, 0x0B)
-        self.assertEqual(kb.target_tid, p8c)
-        self.assertEqual(kb.target_channel, 3)
-        self.assertEqual(kb.label, "客厅主灯")
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(
+            tuple(evs[0][key] for key in ("tid", "hw_type", "retain", "op", "target_type",
+                                          "target_arg1", "target_arg2", "key_num", "gesture")),
+            (k8, HW_TYPE_K8PRO, 0, 1, PANEL_TARGET_SWITCH, 0x0B, 0, 1, PANEL_GESTURE_SINGLE),
+        )
+        self.assertFalse(evs[0].get("learned"))
+        self.assertTrue(store.panel_learning_active)
+        self.assertEqual(store.panel_learning_target, {"target_tid": p8c, "target_channel": 3, "label": "客厅主灯"})
+        self.assertFalse(store.panel_key_bindings)
 
         # 2. LED ACK (body[:2] == 00 03 -> must NOT be dropped by 00 00 guard!)
         f2 = build_5a(2, 0x90, bytes.fromhex(k8 + "FFFE011F610003020100000000000001"))
@@ -2800,6 +3069,7 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evs[0]["key_num"], 2)
         self.assertEqual(evs[0]["gesture"], PANEL_GESTURE_LONG)
         self.assertEqual(evs[0]["gesture_name"], "long")
+        self.assertEqual(evs[0]["gesture_semantic"], "triple")
         self.assertEqual(store.last_panel_button_event["key_num"], 2)
 
         # 4. Climate screen bind ACK: sub=0x1F fam=0x62 op=0xA0
@@ -2820,26 +3090,30 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         dumped = store.export_panel_bindings()
         store2 = P9SStateStore()
         store2.load_panel_bindings(dumped)
-        self.assertIn((k8, 1, 1), store2.panel_key_bindings)
-        self.assertEqual(store2.panel_key_bindings[(k8, 1, 1)].label, "客厅主灯")
+        self.assertFalse(store2.panel_key_bindings)
         self.assertEqual(store2.kswitch_bindings[(k8, 1, 0)].target_route, 2)
         self.assertTrue(store2.kswitch_bindings[(k8, 1, 0)].direct_connection)
 
         # 6. Unbind ACK + cancel learn ACK + ensure zero raw_devices pollution
+        from custom_components.thinkhome_p9s.protocol import PanelKeyBinding
+
+        prior = PanelKeyBinding(k8, 1, 1, PANEL_TARGET_SWITCH, 11, 0, p8c, 3, "客厅主灯")
+        store.panel_key_bindings[(k8, 1, 1)] = prior
         f5 = build_5a(5, 0x90, bytes.fromhex(k8 + "FFFE011F610000023000000101"))
-        store.apply_frame(parser.feed(f5)[0])
-        self.assertNotIn((k8, 1, 1), store.panel_key_bindings)
-        store.panel_learning_active = True
+        unbind, = store.apply_frame(parser.feed(f5)[0])
+        self.assertEqual((unbind["type"], unbind["op"], unbind["key_num"], unbind["gesture"]),
+                         ("panel_key_bind", 2, 1, 1))
+        self.assertIs(store.panel_key_bindings[(k8, 1, 1)], prior)
         f6 = build_5a(6, 0x90, bytes.fromhex(host + "FFFE011F610000043000000000"))
-        store.apply_frame(parser.feed(f6)[0])
-        self.assertFalse(store.panel_learning_active)
+        cancel, = store.apply_frame(parser.feed(f6)[0])
+        self.assertEqual((cancel["type"], cancel["op"], cancel["tid"]), ("panel_key_learn", 4, host))
+        self.assertTrue(store.panel_learning_active)
         self.assertEqual(len(store.raw_devices), 0)
 
     async def test_client_panel_binding_flows_sensor_and_events(self) -> None:
+        from unittest.mock import AsyncMock
+
         from custom_components.thinkhome_p9s.const import (
-            HW_TYPE_K8PRO,
-            HW_TYPE_P8C,
-            HW_TYPE_P9S,
             PANEL_CLIMATE_TYPE_FLOOR,
             PANEL_GESTURE_DOUBLE,
             PANEL_TARGET_HA_EVENT,
@@ -2863,41 +3137,37 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         client.state.host_tid = host
         sent: list[bytes] = []
 
-        class _DummyWriter:
-            def is_closing(self) -> bool:
-                return False
-
-        client._writer = _DummyWriter()  # type: ignore[assignment]
-
-        async def _capture(raw: bytes, *, before_write=None) -> None:
-            if before_write:
-                before_write()
-            sent.append(raw)
-
-        client._send_raw = _capture  # type: ignore[method-assign]
-        t_host = client.state._ensure_discovered(host)
-        t_host.hw_type = HW_TYPE_P9S
-        t_k8 = client.state._ensure_discovered(k8)
-        t_k8.hw_type = HW_TYPE_K8PRO
-        t_k8.physical_num = 1
-        t_p8c = client.state._ensure_discovered(p8c)
-        t_p8c.hw_type = HW_TYPE_P8C
-        t_p8c.physical_num = 1
+        client._writer = types.SimpleNamespace(is_closing=lambda: False, write=sent.append, drain=AsyncMock())
+        client._owns_terminal = lambda tid: tid in client.state.discovered_terminals
         client._session_bound.update({k8, p8c})
+        authorize = AsyncMock(return_value=True)
+        await _register_learning_scope(self, client, k8, p8c, host, authorize)
+        self.assertFalse(sent)
+        self.assertFalse(client.state.panel_key_bindings)
 
         received_events: list[dict] = []
         client.add_event_listener(received_events.append)
 
         # Direct bind switch auto-resolves P8C phy=1 ch=4 -> global_ch=12 (0x0C)
         await client.async_bind_panel_key(
-            k8, 3, PANEL_TARGET_SWITCH, target_tid=p8c, channel=4, label="餐吊灯", wait_ack=False
+            k8, 3, PANEL_TARGET_SWITCH, target_tid=p8c, channel=4, label="餐吊灯", wait_ack=False,
+            authorize=authorize,
         )
         self.assertEqual(sent[-1][19], 0x61)
         self.assertEqual(sent[-1][22:28], bytes([0x01, 0x10, 0x0C, 0x00, 0x03, 0x01]))
+        self.assertFalse(client.state.panel_key_bindings)
+        self.assertEqual(client.panel_snapshot()["pending"]["old"]["source"], "operator")
+        with self.assertRaises(ValueError):
+            await client.async_start_panel_key_learning(PANEL_TARGET_HA_EVENT, authorize=authorize)
+        self.assertEqual(len(sent), 1)
+        ack = bytes.fromhex(k8 + "FFFE011F61000001100C000301")
+        await client._handle_frame(StreamParser5A().feed(build_5a(1, 0x90, ack))[0])
+        await _wait_panel_settled(client)
+        self.assertEqual(client.state.panel_key_bindings[k8, 3, 1].label, "餐吊灯")
 
         # Start learning for HA event -> auto-binds slot0 host_tid first, then sends fam=0x61
         sent.clear()
-        await client.async_start_panel_key_learning(PANEL_TARGET_HA_EVENT, label="回家模式")
+        await client.async_start_panel_key_learning(PANEL_TARGET_HA_EVENT, label="回家模式", authorize=authorize)
         self.assertIn(host, client._session_bound)
         self.assertEqual(sent[0][4], 0x0A)
         self.assertEqual(sent[1][19], 0x61)
@@ -2905,14 +3175,21 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.state.panel_learning_active)
 
         # Cancel learning -> op=0x04 on host_tid
-        await client.async_cancel_panel_key_learning(wait_ack=False)
+        await client.async_cancel_panel_key_learning(wait_ack=False, authorize=authorize)
         self.assertEqual(sent[-1][22:28], bytes([0x04, 0x30, 0x00, 0x00, 0x00, 0x00]))
+        self.assertEqual(client.panel_snapshot()["pending"]["phase"], "cancelling")
+        cancel = bytes.fromhex(host + "FFFE011F610000043000000000")
+        await client._handle_frame(StreamParser5A().feed(build_5a(2, 0x90, cancel))[0])
+        await _wait_panel_settled(client)
         self.assertFalse(client.state.panel_learning_active)
+        self.assertFalse(client.panel_snapshot()["blocks"])
+        self.assertFalse(any(e["type"] == "panel_button_press" for e in received_events))
 
         # Set key LED + bind floor heat screen
         await client.async_set_panel_key_led(k8, 3, True, wait_ack=False)
         self.assertEqual(sent[-1][21], 0x03)
         self.assertEqual(sent[-1][30], 0x01)
+        client.state._ensure_discovered(dn).hw_type = HW_TYPE_P9X_DN
         await client.async_bind_panel_climate(k8, PANEL_CLIMATE_TYPE_FLOOR, dn, route=1, wait_ack=False)
         self.assertEqual(sent[-1][19], 0x62)
         self.assertEqual(sent[-1][23], 0xA0)
@@ -2920,6 +3197,7 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         parser = StreamParser5A()
         echo = bytes.fromhex(k8 + "FFFE011F62000001A00102" + dn + "0100")
         await client._handle_frame(parser.feed(build_5a(0, 0x90, echo))[0])
+        await _wait_mapping_save(client)
         # Simulate virtual button press -> fires event listener
         press_fr = build_5a(9, 0x90, bytes.fromhex(k8 + "FFFE0181610000030000000200"))
         await client._handle_frame(parser.feed(press_fr)[0])
@@ -2943,6 +3221,8 @@ class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attrs["key_bindings"]), 1)
         self.assertEqual(len(attrs["climate_bindings"]), 1)
         self.assertEqual(attrs["last_button_press"]["gesture_name"], "double")
+        self.assertEqual(attrs["last_button_press"]["gesture_semantic"], "double")
+        self.assertEqual(sum(e["type"] == "panel_button_press" for e in received_events), 1)
 
 
 class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
@@ -4003,10 +4283,18 @@ class TestApplicationDllClientApis(unittest.IsolatedAsyncioTestCase):
         await client.async_set_dimmer_group(tid, 3, "brightness", 80, wait_ack=False)
         await client.async_set_legacy_lock(tid, 2, route=4)
         await client.async_set_system_base_setting(tid, 0xD2, 60, wait_ack=False)
-        await client.async_set_wall_switch(
-            tid, 1, 2, device_num=3, device_key=4, switch_num=5, switch_act=6,
-            panel_id="01020304", panel_num=1, layout="wireless",
-        )
+        # Retain the wireless codec vector without treating it as an authorized write.
+        from custom_components.thinkhome_p9s.protocol import build_cmd10_wall_switch
+
+        wireless = dict(device_num=3, device_key=4, switch_num=5, switch_act=6,
+                        panel_id="01020304", panel_num=1, layout="wireless")
+        raw = build_cmd10_wall_switch(0, tid, 1, 2, **wireless)
+        encoded, = StreamParser5A().feed(raw)
+        self.assertEqual(encoded.data[15:28], bytes((0, 1, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 1)))
+        with self.assertRaises(ValueError):
+            await client.async_set_wall_switch(tid, 1, 2, **wireless)
+        self.assertEqual(len(sent), 3)
+        await client.async_set_wall_switch(tid, 1, 2, **{**wireless, "layout": "status"})
         await client.async_set_kswitch_state(tid, 2, 3, 0x123456, selector=0x21)
         await client.async_set_power_detection_power(tid, 1, True)
         await client.async_set_music_tcon(tid, 1, 2, 7)
@@ -4018,7 +4306,7 @@ class TestApplicationDllClientApis(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0].data[18:], bytes((0, 0, 0xAB, 80)))
         self.assertEqual(frames[1].data[18:], bytes((0, 0, 0x10, 2)))
         self.assertEqual(frames[2].data[18:], bytes((0xD2, 0, 0, 0, 0x3C)))
-        self.assertEqual(frames[3].data[15:28], bytes((0, 1, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 1)))
+        self.assertEqual(frames[3].data[15:], bytes((0, 3, 5, 6, 1, 2, 3, 4, 1, 0, 1)))
         self.assertEqual(frames[4].data[13:22], bytes((0x21, 0x62, 0, 0, 2, 3, 0x12, 0x34, 0x56)))
         self.assertEqual(frames[5].data[18:], bytes((0x21, 0, 0, 0, 1)))
         self.assertEqual(frames[6].data[18:], bytes((0, 7, 0x35, 2)))
@@ -4129,7 +4417,9 @@ class TestApplicationDllClientApis(unittest.IsolatedAsyncioTestCase):
         panel = "AA03000000000062"
         target = "AA03000000000016"
 
+        await _attach_mapping_store(self, client)
         await client.async_bind_kswitch_target(panel, 2, "floor_heat", target, 3)
+        await _wait_mapping_save(client)
         frame = StreamParser5A().feed(sent[-1])[0]
         self.assertEqual(frame.data[13:15], bytes((0x0F, 0x62)))
         self.assertEqual(frame.data[17], 2)
@@ -4137,6 +4427,7 @@ class TestApplicationDllClientApis(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.state.kswitch_bindings[(panel, 2, 1)].bound_type, 1)
 
         await client.async_unbind_kswitch_target(panel, 2, "floor_heat")
+        await _wait_mapping_save(client)
         frame = StreamParser5A().feed(sent[-1])[0]
         self.assertEqual(frame.data[18:21], bytes((0xA0, 2, 2)))
         self.assertNotIn((panel, 2, 1), client.state.kswitch_bindings)
@@ -4197,6 +4488,7 @@ class ApplicationHarness:
             ),
         )
         self.pkg._ensure_services_registered(hass)
+        self.hass = hass
         c._owns_terminal = lambda tid: self.pkg._owns_terminal(hass, c, tid)
         self.item = dict(target_tid=self.tid, route=1, res_type="11", key_num=0, value="0000FF")
 
@@ -4234,6 +4526,7 @@ class ApplicationHarness:
 
 class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyncioTestCase):
     async def test_kswitch_action_relay_and_query_reply(self):
+        self.rt.bindings_store = await _attach_mapping_store(self, self.client)
         from custom_components.thinkhome_p9s.protocol import ClimateZoneState, FreshAirState
 
         state = self.client.state
@@ -4773,6 +5066,7 @@ class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyn
         self.assertEqual(await asyncio.gather(*tasks), [2, 2])
 
     async def test_mapping_only_commits_matching_ack_and_survives_reload(self):
+        self.rt.bindings_store = await _attach_mapping_store(self, self.client)
         c = self.client
         bindings = c.state.kswitch_bindings
         key = (self.panel, 1, 0)
@@ -4780,6 +5074,7 @@ class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyn
         await self.sent()
         self.assertNotIn(key, bindings)
         await self.rx(f"1F62000001A00101{self.tid}0100", self.panel)
+        await _wait_mapping_save(c)
         self.assertEqual(bindings[key].target_tid, self.tid)
         task = asyncio.create_task(c.async_bind_panel_climate(self.panel, 1, self.other, 3))
         await self.sent()
@@ -4804,9 +5099,11 @@ class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyn
         await c.async_set_kswitch_setting(self.panel, 1, 0xA0, set_cmd=2, mapping_type=1,
                                          mapping_sequence=self.other, mapping_route=3)
         await self.rx(f"1F62000001A00201{self.other}0300", self.panel)
+        await _wait_mapping_save(c)
         self.assertNotIn(key, bindings)
 
     async def test_panel_handshake_readonly_and_unknown_zone_do_not_write(self):
+        self.rt.bindings_store = await _attach_mapping_store(self, self.client)
         c = self.client
         await self.service("bind_kswitch_target", panel_tid=self.panel, target_tid=self.tid,
                            target_route=2, write_panel="false")
@@ -4825,6 +5122,7 @@ class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyn
         self.assertEqual(self.tx[-1][13:].hex(), "216200000111000001")
 
     async def test_panel_push_uses_exact_zone_polarity_and_tenths(self):
+        self.rt.bindings_store = await _attach_mapping_store(self, self.client)
         for route, kind in enumerate(("ac", "floor_heat", "fresh_air", "ac"), 1):
             await self.client.async_bind_kswitch_target(
                 self.panel, route, kind, self.tid, 2, direct_connection=route == 4, write_panel=False
@@ -4901,6 +5199,7 @@ class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyn
         self.assertFalse(self.client.state.water_heaters[self.tid, 1].heating)
 
     async def test_transactions_ignore_acks_while_queued_for_write(self):
+        self.rt.bindings_store = await _attach_mapping_store(self, self.client)
         c = self.client
         echo = f"1F62000001A00101{self.tid}0100"
         async with c._tx_lock:
@@ -4922,9 +5221,70 @@ class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyn
         self.assertTrue(await mapping)
         self.assertEqual(await pattern, 1)
 
+    async def test_learning_commit_and_reload_preserves_resolved_lamp_and_label(self):
+        from unittest.mock import AsyncMock
+        from custom_components.thinkhome_p9s.const import PANEL_TARGET_SWITCH
+        from custom_components.thinkhome_p9s.panel_store import PanelStore
+
+        c = self.client
+        authorize = AsyncMock(return_value=True)
+        backend = await _register_learning_scope(self, c, self.panel, self.tid, self.other, authorize)
+        self.assertTrue(await c.async_start_panel_key_learning(
+            PANEL_TARGET_SWITCH, target_tid=self.tid, channel=3, label="客厅主灯", authorize=authorize,
+        ))
+        self.assertEqual(self.tx[-1][13:].hex(), "0f610000011003000000")
+        self.assertTrue(c.state.panel_learning_active)
+        self.assertFalse(c.state.panel_key_bindings)
+        await self.rx("1F61000001100B000101", self.panel)
+        await _wait_panel_settled(c)
+        self.assertFalse(c.state.panel_learning_active)
+        self.assertFalse(c.panel_snapshot()["blocks"])
+        restored = P9SClient("offline.invalid")
+        journal = PanelStore(backend, restored.state, entry_id="entry", coord_id=self.coord)
+        await restored.async_attach_panel_store(journal, entry_id="entry", coord_id=self.coord)
+        for client in (c, restored):
+            kb = client.state.panel_key_bindings[self.panel, 1, 1]
+            self.assertEqual((kb.target_type, kb.target_arg1, kb.target_tid, kb.target_channel, kb.label),
+                             (PANEL_TARGET_SWITCH, 11, self.tid, 3, "客厅主灯"))
+            record, = client.panel_snapshot()["records"]
+            self.assertEqual(record["previous"]["source"], "operator")
+            self.assertEqual(record["previous"]["binding"]["target_channel"], 2)
+        self.assertEqual(len(self.tx), 1)
+
     async def test_wall_switch_category_hex_and_out_of_range_writes(self):
-        await self.service("set_wall_switch", tid=self.panel, set_cmd="1", category="30")
+        from unittest.mock import AsyncMock
+
+        entry = types.SimpleNamespace(entry_id="entry", options={}, data={CONF_COORD_ID: self.coord})
+        user = types.SimpleNamespace(is_active=True, is_admin=True)
+        self.hass.config_entries = types.SimpleNamespace(async_get_entry=lambda key: entry if key == "entry" else None)
+        self.hass.auth = types.SimpleNamespace(async_get_user=AsyncMock(return_value=user))
+        context = types.SimpleNamespace(user_id="operator")
+        authorize = self.pkg.panel_authorizer(self.hass, entry, self.rt, context.user_id)
+        await _register_learning_scope(self, self.client, self.panel, self.tid, self.other, authorize)
+
+        async def wall(**fields):
+            data = dict(tid=self.other, set_cmd="1", category="30", **fields)
+            await self.services["set_wall_switch"](types.SimpleNamespace(context=context, data=data))
+
+        # A zero key is learning. The source for HA events must be the verified host.
+        with self.assertRaises(self.pkg.HomeAssistantError):
+            await self.service("set_wall_switch", tid=self.other, set_cmd="1", category="30")
+        with self.assertRaises(self.pkg.HomeAssistantError):
+            await wall(device_key=256)
+        with self.assertRaises(self.pkg.HomeAssistantError):
+            await wall(register_spare=True)
+        self.assertFalse(self.tx)
+        await wall()
         self.assertEqual(self.tx[-1][13:].hex(), "0f610000013000000000")
+        self.assertTrue(self.client.state.panel_learning_active)
+        await self.services["cancel_panel_key_learning"](
+            types.SimpleNamespace(context=context, data=dict(wait_ack=False))
+        )
+        self.assertEqual(self.tx[-1][13:].hex(), "0f610000043000000000")
+        await self.rx("1F610000043000000000", self.other)
+        await _wait_panel_settled(self.client)
+        self.assertFalse(self.client.state.panel_learning_active)
+        self.assertFalse(self.client.panel_snapshot()["blocks"])
         for service, values in (
             ("set_wall_switch", dict(set_cmd="1", category="30", device_key=256)),
             ("set_legacy_lock", {}),
@@ -4934,7 +5294,7 @@ class TestApplicationReviewRegressions(ApplicationHarness, unittest.IsolatedAsyn
         ):
             with self.subTest(service=service), self.assertRaises(self.pkg.HomeAssistantError):
                 await self.service(service, tid=self.panel, **values)
-        self.assertEqual(len(self.tx), 1)
+        self.assertEqual(len(self.tx), 2)
 
     async def test_relay_local_off_echo(self):
         await self.rx("11110000010000F000")
